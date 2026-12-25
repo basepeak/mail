@@ -4,17 +4,24 @@
 //! can be reached.
 use i_slint_core::InternalToken;
 use i_slint_core::accessibility::AccessibleStringProperty;
-use i_slint_core::input::FocusReason;
+use i_slint_core::input::{FocusReason, TouchPhase};
 use i_slint_core::item_tree::{ItemRc, ParentItemTraversalMode};
 use i_slint_core::items::{AccessibleRole, Clip, Flickable, ScrollBehavior, TextInput};
-use i_slint_core::lengths::LogicalLength;
+use i_slint_core::lengths::{LogicalLength, LogicalVector};
+use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
 use slint::platform::{
-    Platform, WindowAdapter,
+    Platform, WindowAdapter, WindowEvent,
     software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
 };
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, ModelRc, Rgb8Pixel, VecModel};
-use std::{cell::Cell, iter, ops::ControlFlow, ops::Range, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    iter,
+    ops::{ControlFlow, Range},
+    rc::Rc,
+    time::Duration,
+};
 
 slint::slint! {
     #[edition = "1.19"]
@@ -312,6 +319,31 @@ impl Phone {
             .unwrap_or_else(|| panic!("no {label}"))
     }
 
+    /// A finger comes down on an element, goes down the screen by this much and
+    /// leaves it.
+    fn drag_down(&self, item: &ItemRc, by: f32) {
+        let geometry = item.geometry();
+        let from = item.map_to_window(geometry.origin) + geometry.size.to_vector() / 2.0;
+        let touch = |step: u8, phase| {
+            self.clock.set(self.clock.get() + Duration::from_millis(16));
+            self.ui
+                .window()
+                .dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+                    id: 0,
+                    position: from + LogicalVector::new(0.0, by * f32::from(step) / 10.0),
+                    phase,
+                    event_time: None,
+                    history: Default::default(),
+                }));
+        };
+        touch(0, TouchPhase::Started);
+        for step in 1..=10 {
+            touch(step, TouchPhase::Moved);
+        }
+        touch(10, TouchPhase::Ended);
+        self.settle();
+    }
+
     /// Scrolls to an element, which then has to show whole above the keyboard.
     #[track_caller]
     fn assert_reaches(&self, label: &str, edge: f32, form: &str) {
@@ -444,6 +476,11 @@ fn onedrive_can_be_connected_on_a_turned_phone() {
     let files = phone.ui.global::<FilesUi>();
     files.set_attachments(false);
     files.set_account_is_microsoft(true);
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    files.on_command({
+        let asked = asked.clone();
+        move |command, _, _| asked.borrow_mut().push(command)
+    });
     for (width, height) in [(640, 336), (865, 387)] {
         // Android's browser goes back to the app by itself. HarmonyOS's may not
         // reach it, and the address it shows then can be pasted.
@@ -455,8 +492,16 @@ fn onedrive_can_be_connected_on_a_turned_phone() {
             files.set_busy(false);
             files.set_signing_in(false);
             phone.open("files", width, height);
+            let top = place(&phone.item("No files to show")).start;
             // Above the line with the status, which has a button of its own later.
             phone.assert_reaches("Connect OneDrive", height as f32 - 56.0, "files");
+            // A finger takes the page back to its top before it pulls to refresh.
+            let scrolled = top - place(&phone.item("No files to show")).start;
+            assert!(scrolled > 10.0, "{width} x {height} has room for the page");
+            asked.borrow_mut().clear();
+            phone.drag_down(&phone.item("Connect OneDrive"), 200.0);
+            assert_eq!(place(&phone.item("No files to show")).start, top);
+            assert!(asked.borrow().iter().all(|command| command != "refresh"));
 
             files.set_busy(true);
             files.set_signing_in(true);
