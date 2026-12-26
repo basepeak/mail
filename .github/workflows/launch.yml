@@ -1,0 +1,46 @@
+name: Loading cursor
+on:
+  push:
+    branches: [ci/launch-cursor]
+permissions:
+  contents: read
+jobs:
+  quality:
+    name: A start in GNOME Shell
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/linux-build-setup
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: quality-default
+          save-if: false
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-nextest@0.9.152
+          fallback: none
+      - name: Build the app
+        run: cargo build --workspace --locked --bin flectar-mail
+      - run: mkdir -p new && cp target/debug/flectar-mail new/ && strip new/flectar-mail
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: app
+          path: new/flectar-mail
+          retention-days: 1
+      - name: Its own tests
+        run: cargo nextest run --workspace --lib --locked --no-fail-fast single_instance activation
+      - name: Try it
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out new
+          gh release download v0.1.0-beta.2 -R flectar/mail -p '*linux-x64.rpm' -O out/beta2.rpm
+          bash probe/host.sh new mixed x11 nox beta
