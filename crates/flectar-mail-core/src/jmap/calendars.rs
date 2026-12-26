@@ -391,45 +391,58 @@ pub(crate) fn logins(config: &AccountConfig) -> Vec<String> {
 
 /// Whether the CalDAV `connection` syncs the calendars that the JMAP
 /// server at `base_url` offers the account whose `logins` these are: a
-/// generic one on the server's site that signs in as the account does. One
-/// signing in as someone else, such as a team's account on the same
-/// server, syncs other calendars, and they sync beside it.
+/// generic one on the server's site that signs in as the account does, or
+/// whose principal schedules for one of its addresses (see
+/// [`same_calendars`]). One signing in as someone else, such as a team's
+/// account on the same server, syncs other calendars, and they sync beside
+/// it.
 pub(crate) fn syncs_the_same(
+    conn: &Connection,
     connection: &repo::caldav::ConnectionConfig,
     base_url: &str,
     logins: &[String],
-) -> bool {
-    same_calendars(
+) -> Result<bool> {
+    Ok(same_calendars(
         connection.kind,
         &connection.base_url,
         &connection.username,
+        &scheduled_for(conn, connection.id)?,
         base_url,
         logins,
-    )
+    ))
 }
 
 /// [`syncs_the_same`], for a CalDAV connection of `kind` to `caldav_url`
-/// signing in as `username`. A user name that is the part of one of the
-/// addresses before the @ is the user too: a server on the site often
-/// signs its users in that way, such as Nextcloud beside a mail server
-/// that knows them by their address.
+/// signing in as `username`, whose principal schedules for
+/// `scheduled_for` (its calendar-user-address-set, RFC 6638 section
+/// 2.4.1). A server that schedules for one of the account's addresses says
+/// the calendars are the account's, whatever name signs in to them, as
+/// Nextcloud does for a user who signs in with a user name other than
+/// their address.
 pub(crate) fn same_calendars(
     kind: CalendarConnectionKind,
     caldav_url: &str,
     username: &str,
+    scheduled_for: &[String],
     base_url: &str,
     logins: &[String],
 ) -> bool {
-    let user = username.trim();
+    let is_login = |name: &str| {
+        let name = name.trim();
+        !name.is_empty() && logins.iter().any(|login| login.eq_ignore_ascii_case(name))
+    };
     kind == CalendarConnectionKind::Generic
         && same_site(caldav_url, base_url)
-        && !user.is_empty()
-        && logins.iter().any(|login| {
-            login.eq_ignore_ascii_case(user)
-                || login
-                    .rsplit_once('@')
-                    .is_some_and(|(local, _)| local.eq_ignore_ascii_case(user))
-        })
+        && (is_login(username) || scheduled_for.iter().any(|address| is_login(address)))
+}
+
+/// The addresses the principal of the CalDAV connection schedules for, as
+/// its last sync found them: none before its first, or when its server
+/// doesn't schedule.
+pub(crate) fn scheduled_for(conn: &Connection, connection_id: i64) -> Result<Vec<String>> {
+    Ok(repo::caldav::scheduling(conn, connection_id)?
+        .map(|(scheduling, _)| scheduling.addresses)
+        .unwrap_or_default())
 }
 
 /// A shared mailbox, to find its calendars and address books on the CalDAV
@@ -474,12 +487,10 @@ fn caldav_syncs(
     base_url: &str,
     signs_in: &SignIn,
 ) -> Result<bool> {
-    let own = repo::caldav::account_connections(conn, account_id)?;
-    if own
-        .iter()
-        .any(|connection| syncs_the_same(connection, base_url, &signs_in.logins))
-    {
-        return Ok(true);
+    for connection in repo::caldav::account_connections(conn, account_id)? {
+        if syncs_the_same(conn, &connection, base_url, &signs_in.logins)? {
+            return Ok(true);
+        }
     }
     let Some(mailbox) = &signs_in.opened else {
         return Ok(false);
@@ -506,7 +517,7 @@ pub(crate) fn give_way(
     logins: &[String],
 ) -> Result<bool> {
     match repo::jmap_calendars::of_account(conn, connection.account_id)? {
-        Some(jmap) if syncs_the_same(connection, &jmap.base_url, logins) => {
+        Some(jmap) if syncs_the_same(conn, connection, &jmap.base_url, logins)? => {
             repo::jmap_calendars::give_way(conn, connection.account_id)
         }
         _ => Ok(false),
@@ -3092,19 +3103,6 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        // The part of an address before the @ is the user too, for an
-        // account that signs in by its address only.
-        let by_address = vec!["bob@example.com".to_owned()];
-        let signs_in_as = |url: &str, username: &str| {
-            syncs_the_same(
-                &caldav(1, url, username),
-                "https://jmap.example.com",
-                &by_address,
-            )
-        };
-        assert!(signs_in_as("https://caldav.example.com/dav/", "Bob"));
-        assert!(!signs_in_as("https://caldav.example.com/dav/", "bobby"));
-        assert!(!signs_in_as("https://caldav.example.org/", "bob"));
         // The user's address, in any case, is the user as much as the name.
         let same = caldav(1, "https://caldav.example.com/dav/", " Alice@Example.com ");
         assert!(give_way(&conn, &same, &logins).unwrap());
@@ -3115,6 +3113,78 @@ mod tests {
         );
         assert!(!give_way(&conn, &same, &logins).unwrap());
         // What the server offers stays noted, for Settings to offer the switch.
+        assert!(
+            repo::jmap_calendars::standing_by(&conn, 1, "https://jmap.example.com", "u1").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_caldav_server_that_schedules_for_their_address_has_their_calendars() {
+        let jmap = "https://jmap.example.com";
+        let logins = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let same = |url: &str, username: &str, scheduled_for: &[&str], logins: &Vec<String>| {
+            let scheduled_for: Vec<String> =
+                scheduled_for.iter().map(|a| (*a).to_owned()).collect();
+            same_calendars(
+                CalendarConnectionKind::Generic,
+                url,
+                username,
+                &scheduled_for,
+                jmap,
+                logins,
+            )
+        };
+        let jane = logins(&["jane.doe@example.com"]);
+        let caldav = "https://cloud.example.com/remote.php/dav/";
+        // A user name that is neither the login nor the address, when the
+        // server schedules for the address.
+        assert!(same(caldav, "jdoe", &["jane.doe@example.com"], &jane));
+        assert!(same(caldav, "jdoe", &["Jane.Doe@Example.com "], &jane));
+        // Without addresses, as before the connection's first sync or from
+        // a server that doesn't schedule, only the login tells.
+        assert!(!same(caldav, "jdoe", &[], &jane));
+        assert!(same(caldav, "jane.doe@example.com", &[], &jane));
+        // Someone with the same name in another domain is someone else.
+        let alice = logins(&["alice@example.org"]);
+        assert!(!same(caldav, "alice", &["alice@example.net"], &alice));
+        // As is a matching address on another site.
+        let elsewhere = "https://cloud.example.net/remote.php/dav/";
+        assert!(!same(elsewhere, "jdoe", &["jane.doe@example.com"], &jane));
+        // Nothing empty matches.
+        assert!(!same(caldav, " ", &["", " "], &jane));
+        // A shared mailbox has the logins of the account that opens it
+        // too, so the opener's principal has its calendars, as the opener's
+        // login does.
+        let shared = logins(&["sales@example.com", "jane.doe@example.com"]);
+        assert!(same(caldav, "jdoe", &["jane.doe@example.com"], &shared));
+        assert!(!same(caldav, "jdoe", &["someone@example.com"], &shared));
+    }
+
+    #[test]
+    fn the_calendars_give_way_once_the_caldav_server_says_whose_they_are() {
+        let conn = crate::db::testutil::calendar_conn();
+        repo::jmap_calendars::offer(&conn, 1, "https://jmap.example.com", "u1").unwrap();
+        let logins = vec!["jane.doe@example.com".to_owned()];
+        let mut connection = repo::caldav::ConnectionConfig {
+            id: 0,
+            account_id: 1,
+            kind: CalendarConnectionKind::Generic,
+            base_url: "https://cloud.example.com/remote.php/dav/".to_owned(),
+            username: "jdoe".to_owned(),
+            principal_url: None,
+            home_set_url: None,
+            enabled: true,
+            last_error: None,
+        };
+        connection.id = repo::caldav::insert_connection(&conn, &connection).unwrap();
+        // Its first sync hasn't told yet whom the principal schedules for.
+        assert!(!give_way(&conn, &connection, &logins).unwrap());
+        let scheduling = crate::caldav::discovery::Scheduling {
+            auto_schedule: true,
+            addresses: vec!["jane.doe@example.com".to_owned()],
+        };
+        repo::caldav::set_scheduling(&conn, connection.id, &scheduling, 1).unwrap();
+        assert!(give_way(&conn, &connection, &logins).unwrap());
         assert!(
             repo::jmap_calendars::standing_by(&conn, 1, "https://jmap.example.com", "u1").unwrap()
         );
