@@ -1,0 +1,65 @@
+name: Typing on an iPhone
+
+# Temporary, on a throwaway branch: the text input for iPhones beside Apple's own text fields. It needs no secret.
+on:
+  push:
+    branches: [tmp/probe-ios-menu]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: probe-ios-menu
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+  # The library of this earlier run is taken, and nothing is built.
+  BUILT_BY: "51920443657"
+jobs:
+  # A mistake in the tests shows here, before a Mac is asked for.
+  types:
+    name: Check the tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: swiftc -swift-version 5 -typecheck .probe/typing/check/stubs.swift .probe/typing/{Typing,Menus,Keyboards}.swift
+  typing:
+    name: ${{ matrix.name }}
+    needs: types
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          # What is in the magnifying glass, in Apple's own field and in ours with the calls made in several ways, and
+          # how long the keyboard takes to hear of a change in both.
+          - { name: glass26, os: macos-26-intel, target: x86_64-apple-ios, system: "26.5", device: "", xcode: "", parts: "glass-theirs glass-look glass-alone glass-next glass-placed glass-placed-alone often-ours often-theirs along-ours along-theirs glass-flush glass-twice glass-nowhere commit-ours" }
+          - { name: glass27, os: xcode-27, target: aarch64-apple-ios-sim, system: "", device: "", xcode: "", parts: "glass-theirs glass-look glass-alone glass-next glass-placed glass-placed-alone often-ours often-theirs along-ours along-theirs glass-flush glass-twice glass-nowhere" }
+          - { name: glass18, os: macos-15-intel, target: x86_64-apple-ios, system: "18.6", device: iPhone-16, xcode: /Applications/Xcode_26.3.app/Contents/Developer, parts: "glass-theirs glass-look glass-alone glass-next glass-placed glass-placed-alone often-ours often-theirs along-ours along-theirs commit-ours" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lib-${{ matrix.target }}
+          path: lib
+          run-id: ${{ env.BUILT_BY }}
+          github-token: ${{ github.token }}
+      - run: bash .probe/typing/typing.sh
+        env:
+          PARTS: ${{ matrix.parts }}
+          SYSTEM: ${{ matrix.system }}
+          DEVICE: ${{ matrix.device }}
+          DEVELOPER_DIR: ${{ matrix.xcode }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: typing-${{ matrix.name }}
+          path: out
+          retention-days: 5
