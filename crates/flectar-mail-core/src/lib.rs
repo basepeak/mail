@@ -29012,7 +29012,9 @@ mod invitation_tests {
                                 auto_schedule,
                                 addresses: vec!["me@test.dev".into()],
                             };
-                            repo::caldav::set_scheduling(conn, 5, &owner, now_ms())
+                            let connection = repo::caldav::get_connection(conn, 5)?.unwrap();
+                            repo::caldav::set_scheduling(conn, &connection, &owner, now_ms())?;
+                            Ok(())
                         })
                         .await
                         .unwrap();
@@ -29100,7 +29102,9 @@ mod invitation_tests {
                     auto_schedule: true,
                     addresses: vec!["me@test.dev".into()],
                 };
-                repo::caldav::set_scheduling(conn, 5, &owner, now_ms())
+                let connection = repo::caldav::get_connection(conn, 5)?.unwrap();
+                repo::caldav::set_scheduling(conn, &connection, &owner, now_ms())?;
+                Ok(())
             })
             .await
             .unwrap();

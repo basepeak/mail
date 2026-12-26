@@ -3194,7 +3194,7 @@ mod tests {
             auto_schedule: true,
             addresses: vec!["jane.doe@example.com".to_owned()],
         };
-        repo::caldav::set_scheduling(&conn, connection.id, &scheduling, 1).unwrap();
+        assert!(repo::caldav::set_scheduling(&conn, &connection, &scheduling, 1).unwrap());
         assert!(give_way(&conn, &connection, &logins).unwrap());
         assert!(
             repo::jmap_calendars::standing_by(&conn, 1, "https://jmap.example.com", "u1").unwrap()
@@ -3211,6 +3211,11 @@ mod tests {
         repo::caldav::update_connection(&conn, &team).unwrap();
         assert!(repo::caldav::scheduling(&conn, team.id).unwrap().is_none());
         assert!(!syncs_the_same(&conn, &team, "https://jmap.example.com", &logins).unwrap());
+        // A sync that asked as it was, before the edit, doesn't bring the
+        // old principal's addresses back.
+        assert!(!repo::caldav::set_scheduling(&conn, &connection, &scheduling, 2).unwrap());
+        assert!(repo::caldav::scheduling(&conn, team.id).unwrap().is_none());
+        assert!(!syncs_the_same(&conn, &team, "https://jmap.example.com", &logins).unwrap());
         // As on another principal or server.
         for moved in [
             repo::caldav::ConnectionConfig {
@@ -3223,7 +3228,7 @@ mod tests {
             },
         ] {
             repo::caldav::update_connection(&conn, &connection).unwrap();
-            repo::caldav::set_scheduling(&conn, connection.id, &scheduling, 1).unwrap();
+            assert!(repo::caldav::set_scheduling(&conn, &connection, &scheduling, 1).unwrap());
             repo::caldav::update_connection(&conn, &moved).unwrap();
             assert!(repo::caldav::scheduling(&conn, moved.id).unwrap().is_none());
         }

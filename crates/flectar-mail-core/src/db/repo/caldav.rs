@@ -172,24 +172,31 @@ pub fn scheduling(
     )))
 }
 
+/// Keeps what the principal of `connection` schedules for, as its server
+/// said at `checked_at`. False, with nothing changed, when the connection
+/// signs in to another server, as another user or to another principal
+/// since it asked (see [`update_connection`]), or is gone.
 pub fn set_scheduling(
     conn: &Connection,
-    connection_id: i64,
+    connection: &ConnectionConfig,
     scheduling: &crate::caldav::discovery::Scheduling,
     checked_at: i64,
-) -> Result<()> {
-    conn.execute(
+) -> Result<bool> {
+    let changed = conn.execute(
         "UPDATE calendar_connections
          SET auto_schedule = ?2, schedule_addresses = ?3, schedule_checked_at = ?4
-         WHERE id = ?1",
+         WHERE id = ?1 AND base_url IS ?5 AND username IS ?6 AND principal_url IS ?7",
         params![
-            connection_id,
+            connection.id,
             scheduling.auto_schedule,
             serde_json::to_string(&scheduling.addresses)?,
-            checked_at
+            checked_at,
+            connection.base_url,
+            connection.username,
+            connection.principal_url,
         ],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 pub fn provider_connection(
