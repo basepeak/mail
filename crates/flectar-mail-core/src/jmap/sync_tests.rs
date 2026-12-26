@@ -1905,6 +1905,10 @@ struct MockCalendars {
     may_not_create: bool,
     /// The SetError Calendar/set answers every change with.
     refuse_calendars: Option<Value>,
+    /// The most events CalendarEvent/get sends at once: it refuses more as
+    /// requestTooLarge, as a server that limits the size of its answers
+    /// does for large events.
+    most_events_in_get: Option<usize>,
 }
 
 impl MockCalendars {
@@ -2255,6 +2259,14 @@ impl MockCalendars {
                 let version = json!("version");
                 if self.no_version && properties.is_some_and(|asked| asked.contains(&version)) {
                     return Err(json!({"type": "invalidArguments", "arguments": ["properties"]}));
+                }
+                let asked = args["ids"].as_array().map(Vec::len);
+                if method == "CalendarEvent/get"
+                    && asked
+                        .zip(self.most_events_in_get)
+                        .is_some_and(|(asked, most)| asked > most)
+                {
+                    return Err(json!({"type": "requestTooLarge"}));
                 }
                 let mut answer = logged_get(objects, log, args);
                 // Only the properties asked for, and the id (RFC 8620
@@ -9846,6 +9858,40 @@ async fn jmap_calendar_listings_start_over_when_events_come_or_go() {
     let synced = calendar_sync(&ctx, &mock, connection).await;
     assert!(!synced.changed);
     assert_eq!(mock.calls("CalendarEvent/query").len(), 5);
+    mock.task.abort();
+}
+
+#[tokio::test]
+async fn jmap_calendar_pages_too_large_to_send_come_in_halves() {
+    let (_dir, ctx, _config) = fixture().await;
+    let (mut server, calendars) = calendars_server(
+        vec![jmap_calendar("work", "Work", 1)],
+        (1..=7)
+            .map(|n| calendar_event(&format!("e{n}"), &["work"], &format!("Meeting {n}")))
+            .collect(),
+    );
+    server.max_objects_in_get = 8;
+    calendars.lock().unwrap().most_events_in_get = Some(3);
+    let mock = server.start().await;
+    let connection = calendars_offered(&ctx, &mock).await;
+    let synced = calendar_sync(&ctx, &mock, connection).await;
+    assert!(synced.changed);
+    // The first page of eight and then of four were too large; the pages
+    // after the one that worked keep its size.
+    let pages = mock
+        .calls("CalendarEvent/query")
+        .iter()
+        .map(|query| {
+            let at = |name: &str| query[name].as_u64().unwrap();
+            (at("position"), at("limit"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pages, [(0, 8), (0, 4), (0, 2), (2, 2), (4, 2), (6, 2)]);
+    assert_eq!(shown_events(&ctx).await.len(), 7);
+    // The listing finished, so the next sync asks for the changes only.
+    let synced = calendar_sync(&ctx, &mock, connection).await;
+    assert!(!synced.changed);
+    assert_eq!(mock.calls("CalendarEvent/query").len(), pages.len());
     mock.task.abort();
 }
 

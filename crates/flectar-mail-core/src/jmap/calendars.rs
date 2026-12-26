@@ -2425,9 +2425,14 @@ impl Source<'_> {
     /// next time. Events that come or go meanwhile move the pages after
     /// them, so the listing starts over when it finds some did. Positions
     /// aren't checked, as Cyrus answers 0 for every page of a query
-    /// without a filter.
+    /// without a filter. A page whose events the server finds too large
+    /// to send at once (requestTooLarge, RFC 8620 section 5.1) comes again
+    /// in halves, and the pages after it keep the size that worked: a
+    /// server may limit the bytes of an answer as well as the number of
+    /// objects, and large events then fit fewer to a page.
     async fn list_events(&self, known: &HashMap<String, Value>) -> Result<bool> {
         let mut changed = false;
+        let mut page = self.page;
         'restart: for _ in 0..MAX_LISTING_RESTARTS {
             let mut listed: Vec<String> = Vec::new();
             let mut state: Option<String> = None;
@@ -2443,7 +2448,7 @@ impl Source<'_> {
                 calls.push((
                     QUERY,
                     json!({
-                        "accountId": self.remote, "position": position, "limit": self.page,
+                        "accountId": self.remote, "position": position, "limit": page,
                         "calculateTotal": true,
                     }),
                 ));
@@ -2461,7 +2466,13 @@ impl Source<'_> {
                     state = Some(text(&response, "state", EVENTS.get)?);
                 }
                 let response = done(answer(), QUERY)?;
-                let events = objects(answer(), EVENTS.get)?;
+                let events = match answer() {
+                    Answer::Failed { kind, .. } if kind == "requestTooLarge" && page > 1 => {
+                        page /= 2;
+                        continue;
+                    }
+                    answer => objects(answer, EVENTS.get)?,
+                };
                 let page_state = text(&response, "queryState", QUERY)?;
                 let total = response["total"].as_u64().ok_or_else(|| {
                     CoreError::Jmap(format!("{QUERY} omitted its requested total"))
