@@ -3150,8 +3150,19 @@ mod tests {
         // As is a matching address on another site.
         let elsewhere = "https://cloud.example.net/remote.php/dav/";
         assert!(!same(elsewhere, "jdoe", &["jane.doe@example.com"], &jane));
-        // Nothing empty matches.
-        assert!(!same(caldav, " ", &["", " "], &jane));
+        // Only the whole address matches.
+        for address in [
+            "jane.doe@example.com.example",
+            "xjane.doe@example.com",
+            "jane.doe@example",
+            "mailto:jane.doe@example.com",
+        ] {
+            assert!(!same(caldav, "jdoe", &[address], &jane), "{address}");
+        }
+        // Nothing empty matches, even an empty login.
+        let with_empty = logins(&["", "jane.doe@example.com"]);
+        assert!(!same(caldav, " ", &[], &with_empty));
+        assert!(!same(caldav, "jdoe", &["", " "], &with_empty));
         // A shared mailbox has the logins of the account that opens it
         // too, so the opener's principal has its calendars, as the opener's
         // login does.
@@ -3188,6 +3199,34 @@ mod tests {
         assert!(
             repo::jmap_calendars::standing_by(&conn, 1, "https://jmap.example.com", "u1").unwrap()
         );
+        // Saved again as it was, the connection keeps what its server said.
+        repo::caldav::update_connection(&conn, &connection).unwrap();
+        assert!(syncs_the_same(&conn, &connection, "https://jmap.example.com", &logins).unwrap());
+        // Signing in as someone else, such as a team, it is someone else
+        // until its server says whom it schedules for.
+        let team = repo::caldav::ConnectionConfig {
+            username: "office".to_owned(),
+            ..connection.clone()
+        };
+        repo::caldav::update_connection(&conn, &team).unwrap();
+        assert!(repo::caldav::scheduling(&conn, team.id).unwrap().is_none());
+        assert!(!syncs_the_same(&conn, &team, "https://jmap.example.com", &logins).unwrap());
+        // As on another principal or server.
+        for moved in [
+            repo::caldav::ConnectionConfig {
+                principal_url: Some("https://cloud.example.com/principals/office/".to_owned()),
+                ..connection.clone()
+            },
+            repo::caldav::ConnectionConfig {
+                base_url: "https://cloud2.example.com/remote.php/dav/".to_owned(),
+                ..connection.clone()
+            },
+        ] {
+            repo::caldav::update_connection(&conn, &connection).unwrap();
+            repo::caldav::set_scheduling(&conn, connection.id, &scheduling, 1).unwrap();
+            repo::caldav::update_connection(&conn, &moved).unwrap();
+            assert!(repo::caldav::scheduling(&conn, moved.id).unwrap().is_none());
+        }
     }
 
     #[test]

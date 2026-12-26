@@ -102,10 +102,19 @@ pub fn insert_connection(conn: &Connection, cfg: &ConnectionConfig) -> Result<i6
 }
 
 /// Replace a connection's server details after a successful discovery. The
-/// last sync error no longer applies.
+/// last sync error no longer applies. Neither does what the principal
+/// schedules for (see [`scheduling`]) once the connection signs in to
+/// another server, as another user or to another principal: its next sync
+/// asks again.
 pub fn update_connection(conn: &Connection, cfg: &ConnectionConfig) -> Result<()> {
     conn.execute(
         "UPDATE calendar_connections SET
+            auto_schedule = CASE WHEN base_url IS ?2 AND username IS ?3
+                AND principal_url IS ?4 THEN auto_schedule END,
+            schedule_addresses = CASE WHEN base_url IS ?2 AND username IS ?3
+                AND principal_url IS ?4 THEN schedule_addresses END,
+            schedule_checked_at = CASE WHEN base_url IS ?2 AND username IS ?3
+                AND principal_url IS ?4 THEN schedule_checked_at END,
             base_url = ?2, username = ?3, principal_url = ?4, home_set_url = ?5,
             enabled = ?6, last_error = NULL
          WHERE id = ?1",

@@ -208,7 +208,10 @@ Nextcloud's own CalDAV, signed in with a user name such as `jdoe`, stand for
 a JMAP server that knows the user as `jane.doe@example.com`. A server that
 doesn't schedule says no addresses, and only the user name counts. Until a
 connection's first sync has asked, the JMAP calendars sync too, and they give
-way at the next pass of mail. The JMAP connection gives way, and
+way at the next pass of mail. Syncs ask again at most once a day, so a changed
+address takes up to a day to count, and a connection edited to sign in to
+another server, as another user or to another principal forgets the addresses
+until its next sync asks. The JMAP connection gives way, and
 `jmap_calendar_offers` keeps the offer for **Switch to JMAP** on that CalDAV
 row in Settings. A CalDAV server signed in as someone else, such as a team's
 account, is other calendars, and syncs beside the JMAP ones. So is one whose
