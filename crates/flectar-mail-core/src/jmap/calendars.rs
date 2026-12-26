@@ -409,7 +409,10 @@ pub(crate) fn syncs_the_same(
 }
 
 /// [`syncs_the_same`], for a CalDAV connection of `kind` to `caldav_url`
-/// signing in as `username`.
+/// signing in as `username`. A user name that is the part of one of the
+/// addresses before the @ is the user too: a server on the site often
+/// signs its users in that way, such as Nextcloud beside a mail server
+/// that knows them by their address.
 pub(crate) fn same_calendars(
     kind: CalendarConnectionKind,
     caldav_url: &str,
@@ -420,7 +423,13 @@ pub(crate) fn same_calendars(
     let user = username.trim();
     kind == CalendarConnectionKind::Generic
         && same_site(caldav_url, base_url)
-        && logins.iter().any(|login| login.eq_ignore_ascii_case(user))
+        && !user.is_empty()
+        && logins.iter().any(|login| {
+            login.eq_ignore_ascii_case(user)
+                || login
+                    .rsplit_once('@')
+                    .is_some_and(|(local, _)| local.eq_ignore_ascii_case(user))
+        })
 }
 
 /// A shared mailbox, to find its calendars and address books on the CalDAV
@@ -3083,6 +3092,19 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        // The part of an address before the @ is the user too, for an
+        // account that signs in by its address only.
+        let by_address = vec!["bob@example.com".to_owned()];
+        let signs_in_as = |url: &str, username: &str| {
+            syncs_the_same(
+                &caldav(1, url, username),
+                "https://jmap.example.com",
+                &by_address,
+            )
+        };
+        assert!(signs_in_as("https://caldav.example.com/dav/", "Bob"));
+        assert!(!signs_in_as("https://caldav.example.com/dav/", "bobby"));
+        assert!(!signs_in_as("https://caldav.example.org/", "bob"));
         // The user's address, in any case, is the user as much as the name.
         let same = caldav(1, "https://caldav.example.com/dav/", " Alice@Example.com ");
         assert!(give_way(&conn, &same, &logins).unwrap());
