@@ -2329,9 +2329,15 @@ impl MockCalendars {
             let Some(identities) = &self.identities else {
                 return Err(json!({"type": "unknownMethod"}));
             };
+            // Its state changes as the identities do.
+            let state = format!("identities-{}", identities.len());
+            let list = match &args["ids"] {
+                Value::Null => identities.clone(),
+                _ => Vec::new(),
+            };
             return Ok(json!({
-                "accountId": "mail-account", "state": "identities-1",
-                "list": identities, "notFound": []
+                "accountId": "mail-account", "state": state,
+                "list": list, "notFound": []
             }));
         }
         if method == "CalendarEvent/query" {
@@ -12550,6 +12556,77 @@ async fn jmap_scheduling_is_for_the_users_mailto_identities() {
         assert!(!scheduling.auto_schedule);
         assert!(scheduling.addresses.is_empty());
     }
+    mock.task.abort();
+}
+
+/// The JMAP connection's settings, as its calendar task signs in with.
+async fn connection_config(ctx: &SyncCtx, connection: i64) -> repo::caldav::ConnectionConfig {
+    ctx.calendar_db
+        .read(move |conn| repo::caldav::get_connection(conn, connection))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// What the connection keeps of whom its server schedules for.
+async fn kept_scheduling(
+    ctx: &SyncCtx,
+    connection: i64,
+) -> Option<(crate::caldav::discovery::Scheduling, i64)> {
+    ctx.calendar_db
+        .read(move |conn| repo::caldav::scheduling(conn, connection))
+        .await
+        .unwrap()
+}
+
+/// Has the answer the connection keeps of its scheduling be `ago` old.
+async fn age_scheduling(ctx: &SyncCtx, connection: i64, ago: i64) {
+    ctx.calendar_db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE calendar_connections SET schedule_checked_at = ?2 WHERE id = ?1",
+                rusqlite::params![connection, crate::models::now_ms() - ago],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// The user's identity on the server, that it schedules for.
+fn my_identity() -> Value {
+    json!({"id": "i1", "name": "Me", "calendarAddress": "mailto:me@test.dev", "isDefault": true})
+}
+
+/// A server that starts scheduling for the user, as when an administrator
+/// turns it on, is asked again well within the day that a positive answer
+/// is kept: an empty answer two hours old no longer holds.
+#[tokio::test]
+async fn a_jmap_server_that_scheduled_for_no_one_is_asked_again_within_the_day() {
+    const HOUR: i64 = 60 * 60 * 1_000;
+    let (_dir, ctx, _config) = fixture().await;
+    let (server, calendars) =
+        calendars_server(vec![writable_calendar("work", "Work", 1)], Vec::new());
+    calendars.lock().unwrap().identities = Some(Vec::new());
+    let mock = server.start().await;
+    let connection = calendars_offered(&ctx, &mock).await;
+    let cfg = connection_config(&ctx, connection).await;
+    crate::caldav::task::refresh_jmap_scheduling(&ctx.calendar_db, &cfg, &mock.connected)
+        .await
+        .unwrap();
+    let (kept, _) = kept_scheduling(&ctx, connection).await.unwrap();
+    assert!(!kept.auto_schedule);
+    assert_eq!(mock.calls("ParticipantIdentity/get").len(), 1);
+
+    calendars.lock().unwrap().identities = Some(vec![my_identity()]);
+    age_scheduling(&ctx, connection, 2 * HOUR).await;
+    crate::caldav::task::refresh_jmap_scheduling(&ctx.calendar_db, &cfg, &mock.connected)
+        .await
+        .unwrap();
+    assert_eq!(mock.calls("ParticipantIdentity/get").len(), 2);
+    let (kept, _) = kept_scheduling(&ctx, connection).await.unwrap();
+    assert!(kept.auto_schedule, "the empty answer was kept for the day");
+    assert_eq!(kept.addresses, ["me@test.dev"]);
     mock.task.abort();
 }
 
