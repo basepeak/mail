@@ -10543,7 +10543,13 @@ msgid ""
 msgstr ""
 
 #: ui/dialogs/calendar-event-dialog.slint
-msgid "The calendars of {} are read-only, so new events can't go there."
+msgid "The calendars of {} are read-only, so new events can't be saved to them."
+msgstr ""
+
+#: ui/dialogs/calendar-event-dialog.slint
+msgid ""
+"The calendars of these accounts are read-only, so new events can't be saved "
+"to them:"
 msgstr ""
 
 #: ui/dialogs/calendar-event-dialog.slint
