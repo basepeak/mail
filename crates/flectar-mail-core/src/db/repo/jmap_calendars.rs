@@ -808,6 +808,29 @@ pub fn reminders_changeable(conn: &Connection, calendar: &Calendar) -> Result<bo
         .is_some_and(|calendar| may_update_private(&calendar)))
 }
 
+/// Whether the server's rights let the user change anything in the events
+/// of `calendar`, a calendar of a JMAP connection, as the last listing had
+/// them: write events (theirs or all), change what is theirs alone, or
+/// answer invitations (draft section 4). A calendar this app has no copy of
+/// may.
+pub fn takes_changes(conn: &Connection, calendar: &Calendar) -> Result<bool> {
+    let object: Option<String> = conn
+        .query_row(
+            "SELECT object FROM jmap_calendars WHERE connection_id = ?1 AND remote_id = ?2",
+            params![calendar.connection_id, calendar.url],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(calendar) = object.and_then(|object| serde_json::from_str::<Value>(&object).ok())
+    else {
+        return Ok(true);
+    };
+    let rights = &calendar["myRights"];
+    Ok(writable(&calendar)
+        || may_update_private(&calendar)
+        || rights["mayRSVP"].as_bool() == Some(true))
+}
+
 /// Whether a calendar's events show, as the user set it on the server.
 fn visible(calendar: &Value) -> bool {
     calendar["isVisible"].as_bool() != Some(false)

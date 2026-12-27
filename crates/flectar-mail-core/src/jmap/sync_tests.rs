@@ -10604,6 +10604,57 @@ async fn jmap_events_made_here_that_the_server_has_already_go_up_as_edits() {
 }
 
 #[tokio::test]
+async fn jmap_changes_to_a_calendar_turned_read_only_wait_without_going_up() {
+    let (_dir, ctx, _config) = fixture().await;
+    let work = writable_calendar("work", "Work", 1);
+    let (server, calendars) = calendars_server(
+        vec![work.clone()],
+        vec![calendar_event("e1", &["work"], "Standup")],
+    );
+    let mock = server.start().await;
+    let connection = calendars_offered(&ctx, &mock).await;
+    calendar_sync(&ctx, &mock, connection).await;
+    let id = retitle(&ctx, "Standup", "Daily standup").await;
+
+    // The calendar turns read-only on the server before the change goes:
+    // it is refused here, every time, without asking the server.
+    let mut read_only = work.clone();
+    read_only["myRights"] = json!({"mayReadItems": true});
+    calendars.lock().unwrap().put_calendar(read_only.clone());
+    for _ in 0..2 {
+        let synced = calendar_upload(&ctx, &mock, connection).await;
+        assert_eq!(
+            synced.calendar_error.as_deref(),
+            Some("Could not upload an event to Work (the calendar is read-only)")
+        );
+        assert!(waits_to_go_up(&ctx, id).await);
+    }
+    assert!(mock.calls("CalendarEvent/set").is_empty());
+
+    // Where the user may still answer invitations, the change goes, and
+    // the server says whether it takes it.
+    let mut answers = read_only;
+    answers["myRights"]["mayRSVP"] = json!(true);
+    calendars.lock().unwrap().put_calendar(answers);
+    calendars.lock().unwrap().refuse = Some(json!({"type": "forbidden"}));
+    let synced = calendar_upload(&ctx, &mock, connection).await;
+    assert!(synced.calendar_error.is_some());
+    assert_eq!(mock.calls("CalendarEvent/set").len(), 1);
+    calendars.lock().unwrap().refuse = None;
+
+    // Writable again, the change goes up.
+    calendars.lock().unwrap().put_calendar(work);
+    let synced = calendar_upload(&ctx, &mock, connection).await;
+    assert_eq!(synced.calendar_error, None);
+    assert!(!waits_to_go_up(&ctx, id).await);
+    assert_eq!(
+        calendars.lock().unwrap().events[0]["title"],
+        "Daily standup"
+    );
+    mock.task.abort();
+}
+
+#[tokio::test]
 async fn jmap_uploads_wait_for_the_events_to_sync_and_refusals_show() {
     let (_dir, ctx, _config) = fixture().await;
     let (server, calendars) = calendars_server(

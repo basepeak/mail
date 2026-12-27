@@ -1820,6 +1820,10 @@ fn adapted(kind: &SendKind, error: &Value) -> Option<SendKind> {
     Some(SendKind::Create(event))
 }
 
+/// Why a change to an event of a calendar the user may change nothing in
+/// stays here.
+const READ_ONLY: &str = "the calendar is read-only";
+
 /// What became of a change the server refused with SetError `error`.
 fn refusal(sending: Sending, error: &Value) -> Outcome {
     match (&sending.kind, error["type"].as_str()) {
@@ -1940,9 +1944,15 @@ impl Source<'_> {
                 .map(|push| push.row.event.id)
                 .collect::<Vec<_>>();
             let connection = self.connection.clone();
+            let calendars = window
+                .iter()
+                .map(|push| push.calendar.clone())
+                .collect::<Vec<_>>();
             // The rows as they are now: an edit made meanwhile goes up as
             // well, and a pull may have linked a new event to the server's.
-            let (rows, occurrences) = self
+            // And the calendars the server, as it listed them last, lets
+            // the user change nothing in.
+            let (rows, occurrences, closed) = self
                 .db
                 .read(move |conn| {
                     let mut rows = Vec::new();
@@ -1951,7 +1961,13 @@ impl Source<'_> {
                     }
                     let occurrences =
                         repo::actions::waiting_occurrences(conn, connection.account_id)?;
-                    Ok((rows, occurrences))
+                    let mut closed = HashSet::new();
+                    for calendar in calendars {
+                        if !repo::jmap_calendars::takes_changes(conn, &calendar)? {
+                            closed.insert(calendar.id);
+                        }
+                    }
+                    Ok((rows, occurrences, closed))
                 })
                 .await?;
             let occurrences = occurrences
@@ -1974,6 +1990,13 @@ impl Source<'_> {
                     row,
                     ..(*push).clone()
                 };
+                // A calendar that turned read-only since the change was
+                // made: the server would refuse it every time. It waits
+                // here, and goes up if the calendar becomes writable again.
+                if closed.contains(&push.calendar.id) {
+                    outcomes.push(Outcome::Refused(push, READ_ONLY.into()));
+                    continue;
+                }
                 match sending_of(push, events, &waiting, self_email) {
                     Plan::Send(item) => sending.push(item),
                     Plan::Record(outcome) => outcomes.push(outcome),
