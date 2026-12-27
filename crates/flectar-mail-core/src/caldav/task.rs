@@ -600,6 +600,64 @@ enum Session {
     },
 }
 
+/// Ask the JMAP server of the connection `cfg`, signed in as `client`, the
+/// addresses it schedules for ([`crate::jmap::calendars::scheduling`]),
+/// when that is unknown or a day old, and keep its answer. Only a server
+/// that asks to wait is a failure.
+pub(crate) async fn refresh_jmap_scheduling(
+    db: &Db,
+    cfg: &ConnectionConfig,
+    client: &ConnectedClient,
+) -> Result<()> {
+    let connection_id = cfg.id;
+    let Ok(known) = db
+        .read(move |conn| repo::caldav::scheduling(conn, connection_id))
+        .await
+    else {
+        return Ok(());
+    };
+    let fresh = known.is_some_and(|(_, checked_at)| now_ms() - checked_at < SCHEDULING_REFRESH_MS);
+    if fresh {
+        return Ok(());
+    }
+    let scheduling = crate::jmap::calendars::scheduling(client).await;
+    keep_scheduling(db, cfg, scheduling).await
+}
+
+/// Keeps what the server of the connection `cfg` said of its scheduling,
+/// `asked`. Only a server that asks to wait is a failure.
+async fn keep_scheduling(
+    db: &Db,
+    cfg: &ConnectionConfig,
+    asked: Result<super::discovery::Scheduling>,
+) -> Result<()> {
+    let connection_id = cfg.id;
+    match asked {
+        Ok(scheduling) => {
+            // Not if the user changed whom the connection signs in as
+            // meanwhile: its next sync asks again.
+            let asked = cfg.clone();
+            let stored = db
+                .write(move |conn| repo::caldav::set_scheduling(conn, &asked, &scheduling, now_ms()))
+                .await;
+            if let Err(error) = stored {
+                tracing::warn!(
+                    connection_id,
+                    %error,
+                    "storing whether a calendar connection schedules failed"
+                );
+            }
+        }
+        Err(error @ CoreError::RateLimited { .. }) => return Err(error),
+        Err(error) => tracing::debug!(
+            connection_id,
+            %error,
+            "calendar connection did not say whether it schedules"
+        ),
+    }
+    Ok(())
+}
+
 async fn sign_in(
     db: &Db,
     mail_db: &Db,
@@ -1332,20 +1390,23 @@ impl Cycle<'_> {
 
     /// Ask a CalDAV server whether it schedules for the account, when that
     /// is unknown or a day old ([`super::discovery::scheduling`]), and a
-    /// JMAP server the addresses it schedules for when asked
-    /// ([`crate::jmap::calendars::scheduling`]). Answers to invitations in
-    /// its calendars go by mail until it says so, and so do the invitations
-    /// of meetings made there. Only a server that asks to wait is a failure.
+    /// JMAP server the addresses it schedules for when asked (see
+    /// [`refresh_jmap_scheduling`]). Answers to invitations in its calendars
+    /// go by mail until it says so, and so do the invitations of meetings
+    /// made there. Only a server that asks to wait is a failure.
     async fn refresh_scheduling(&self, cfg: &ConnectionConfig, session: &Session) -> Result<()> {
-        if !matches!(
-            session,
+        let transport = match session {
+            Session::Jmap { client } => {
+                return refresh_jmap_scheduling(self.db, cfg, client).await;
+            }
             Session::Dav {
+                transport,
                 google_token: None,
-                ..
-            } | Session::Jmap { .. }
-        ) {
-            return Ok(());
-        }
+            } => transport,
+            Session::Dav { .. } | Session::Graph { .. } | Session::Exchange { .. } => {
+                return Ok(());
+            }
+        };
         let connection_id = cfg.id;
         let known = self
             .db
@@ -1364,44 +1425,13 @@ impl Cycle<'_> {
         if fresh {
             return Ok(());
         }
-        let scheduling = match session {
-            Session::Jmap { client } => crate::jmap::calendars::scheduling(client).await,
-            Session::Dav { transport, .. } => {
-                let Some(calendar) = calendars.first() else {
-                    return Ok(());
-                };
-                super::discovery::scheduling(transport, &calendar.url, cfg.principal_url.as_deref())
-                    .await
-            }
-            Session::Graph { .. } | Session::Exchange { .. } => return Ok(()),
+        let Some(calendar) = calendars.first() else {
+            return Ok(());
         };
-        match scheduling {
-            Ok(scheduling) => {
-                // Not if the user changed whom the connection signs in as
-                // meanwhile: its next sync asks again.
-                let asked = cfg.clone();
-                let stored = self
-                    .db
-                    .write(move |conn| {
-                        repo::caldav::set_scheduling(conn, &asked, &scheduling, now_ms())
-                    })
-                    .await;
-                if let Err(error) = stored {
-                    tracing::warn!(
-                        connection_id,
-                        %error,
-                        "storing whether a calendar connection schedules failed"
-                    );
-                }
-            }
-            Err(error @ CoreError::RateLimited { .. }) => return Err(error),
-            Err(error) => tracing::debug!(
-                connection_id,
-                %error,
-                "calendar connection did not say whether it schedules"
-            ),
-        }
-        Ok(())
+        let scheduling =
+            super::discovery::scheduling(transport, &calendar.url, cfg.principal_url.as_deref())
+                .await;
+        keep_scheduling(self.db, cfg, scheduling).await
     }
 
     /// Carry out a queued answer to an invitation through the server that
