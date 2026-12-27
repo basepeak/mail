@@ -35,6 +35,9 @@ export struct CalendarEditorTarget {
 export global CalendarEditorCalendars {
     in property <[CalendarEditorTarget]> targets;
     in property <[string]> labels;
+    // The addresses of the accounts whose calendars are all read-only, which
+    // a new event can't go to, or empty.
+    in property <string> read-only-accounts;
     in-out property <int> current-index: 0;
     out property <bool> local: CalendarEditorCalendars.current-index >= 0
         && CalendarEditorCalendars.current-index < CalendarEditorCalendars.targets.length
@@ -495,6 +498,12 @@ export component CalendarEventDialog inherits Rectangle {
                                 text: CalendarEditorCalendars.local
                                     ? @tr("Saved only on this device. Not synced to a calendar server.")
                                     : @tr("Sync is paused for this calendar. Changes wait until you turn it back on in Settings.");
+                                color: root.muted-text;
+                                font-size: TypeScale.caption;
+                                wrap: word-wrap;
+                            }
+                            if CalendarEditorCalendars.local && CalendarEditorCalendars.read-only-accounts != "" && !root.calendar_event_editing : Text {
+                                text: @tr("The calendars of {} are read-only, so new events can't go there.", CalendarEditorCalendars.read-only-accounts);
                                 color: root.muted-text;
                                 font-size: TypeScale.caption;
                                 wrap: word-wrap;

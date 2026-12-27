@@ -395,6 +395,26 @@ pub(crate) fn editor_targets(
     targets
 }
 
+/// The addresses of the accounts whose calendars here are all read-only, in
+/// the order of the accounts: a new event can go to none of them, and the
+/// editor says so beside this device's calendar. Calendars whose sync is
+/// off in the calendar view count as none.
+pub(crate) fn read_only_accounts(state: &LocalCalendarState) -> Vec<String> {
+    state
+        .accounts
+        .iter()
+        .filter(|account| {
+            let mut enabled = state
+                .sources
+                .iter()
+                .filter(|source| source.account_id == account.id && source.enabled)
+                .peekable();
+            enabled.peek().is_some() && enabled.all(|source| source.read_only)
+        })
+        .map(|account| account.email.clone())
+        .collect()
+}
+
 /// Whether an event may go to the calendar without the user choosing it: the
 /// account's default calendar, or another of the user's own. The core gives an
 /// account whose calendars are all someone else's no default.
@@ -468,6 +488,11 @@ pub(crate) fn apply_editor_targets(
     let editor = app.global::<CalendarEditorCalendars>();
     editor.set_targets(ModelRc::new(VecModel::from(targets)));
     editor.set_labels(ModelRc::new(VecModel::from(labels)));
+    editor.set_read_only_accounts(if editing.is_none() {
+        read_only_accounts(state).join(", ").into()
+    } else {
+        SharedString::default()
+    });
     editor.set_current_index(0);
     app.global::<CalendarEditorForm>().set_microsoft(microsoft);
     app.global::<CalendarEditorForm>()
@@ -1454,10 +1479,24 @@ mod tests {
             targets[0].local,
             "an account without calendars keeps it here"
         );
+        assert!(read_only_accounts(&state).is_empty(), "two take events");
+        // When every calendar of an account that syncs is read-only, a new
+        // event stays here, and the editor names the account. One whose
+        // sync is off doesn't count, and an account without calendars isn't
+        // named.
+        state.sources = vec![
+            source(9, true, true, false),
+            source(10, false, false, false),
+        ];
+        let targets = editor_targets(&state, None, &paused, "Calendar", "Local");
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].local);
+        assert_eq!(read_only_accounts(&state), ["owner@calendar.example"]);
         state.sources.clear();
         let targets = editor_targets(&state, None, &paused, "Calendar", "Local");
         assert_eq!(targets.len(), 1);
         assert!(targets[0].local);
+        assert!(read_only_accounts(&state).is_empty(), "none at all");
     }
 
     fn event(id: i32, day: u32, start: i32, duration: i64, all_day: bool) -> LocalCalendarEvent {

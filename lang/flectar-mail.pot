@@ -10543,6 +10543,10 @@ msgid ""
 msgstr ""
 
 #: ui/dialogs/calendar-event-dialog.slint
+msgid "The calendars of {} are read-only, so new events can't go there."
+msgstr ""
+
+#: ui/dialogs/calendar-event-dialog.slint
 msgid "You don't have permission to invite people in this calendar."
 msgstr ""
 
