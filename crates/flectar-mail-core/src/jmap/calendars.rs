@@ -864,6 +864,15 @@ async fn set_calendars(c: &ConnectedClient, change: &CalendarChange) -> Result<L
         if kept {
             return Err(CoreError::Jmap("the server always keeps it synced".into()));
         }
+        // A server that doesn't let the user make the change, as one may
+        // for the name or color of a calendar someone shares, though the
+        // draft lets anyone subscribed set them (section 4.3).
+        if matches!(
+            error["type"].as_str(),
+            Some("forbidden" | "accountReadOnly")
+        ) {
+            return Err(CoreError::JmapRefused(reason(error)));
+        }
         return Err(CoreError::Jmap(reason(error)));
     }
     Ok(Listed {
