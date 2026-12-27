@@ -808,12 +808,31 @@ pub fn reminders_changeable(conn: &Connection, calendar: &Calendar) -> Result<bo
         .is_some_and(|calendar| may_update_private(&calendar)))
 }
 
-/// Whether the server's rights let the user change anything in the events
-/// of `calendar`, a calendar of a JMAP connection, as the last listing had
-/// them: write events (theirs or all), change what is theirs alone, or
-/// answer invitations (draft section 4). A calendar this app has no copy of
-/// may.
-pub fn takes_changes(conn: &Connection, calendar: &Calendar) -> Result<bool> {
+/// What the server's rights let the user change in the events of a
+/// calendar of a JMAP connection (draft section 4), as the last listing had
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangeRights {
+    /// Write events: theirs or all of them.
+    pub write: bool,
+    /// Change what is theirs alone, such as their reminders.
+    pub private: bool,
+    /// Answer invitations.
+    pub rsvp: bool,
+}
+
+impl ChangeRights {
+    pub const ALL: Self = Self {
+        write: true,
+        private: true,
+        rsvp: true,
+    };
+}
+
+/// What the user may change in the events of `calendar`, a calendar of a
+/// JMAP connection, as the last listing had its rights. Everything, for a
+/// calendar this app has no copy of.
+pub fn change_rights(conn: &Connection, calendar: &Calendar) -> Result<ChangeRights> {
     let object: Option<String> = conn
         .query_row(
             "SELECT object FROM jmap_calendars WHERE connection_id = ?1 AND remote_id = ?2",
@@ -823,12 +842,13 @@ pub fn takes_changes(conn: &Connection, calendar: &Calendar) -> Result<bool> {
         .optional()?;
     let Some(calendar) = object.and_then(|object| serde_json::from_str::<Value>(&object).ok())
     else {
-        return Ok(true);
+        return Ok(ChangeRights::ALL);
     };
-    let rights = &calendar["myRights"];
-    Ok(writable(&calendar)
-        || may_update_private(&calendar)
-        || rights["mayRSVP"].as_bool() == Some(true))
+    Ok(ChangeRights {
+        write: writable(&calendar),
+        private: may_update_private(&calendar),
+        rsvp: calendar["myRights"]["mayRSVP"].as_bool() == Some(true),
+    })
 }
 
 /// Whether a calendar's events show, as the user set it on the server.
