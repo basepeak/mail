@@ -13458,6 +13458,20 @@ impl Core {
             }
         }
 
+        // Whether its server or this app invites the guests is decided
+        // below, by what the server last said of its scheduling. One that
+        // said a while ago it schedules for no one may have started to.
+        if !args.attendees.is_empty() {
+            caldav::task::recheck_scheduling_for_meeting(
+                &self.calendar_db,
+                &self.db,
+                &self.credentials,
+                account_id,
+                args.calendar_id,
+            )
+            .await;
+        }
+
         let uid = format!("{}-{}@flectar-mail", now_ms(), crate::mime::rand_token());
         let attendees: Vec<EventAttendee> = args
             .attendees
@@ -30303,7 +30317,13 @@ mod invitation_tests {
                                 addresses: vec!["me@test.dev".into()],
                             };
                             let connection = repo::caldav::get_connection(conn, 5)?.unwrap();
-                            repo::caldav::set_scheduling(conn, &connection, &owner, now_ms())?;
+                            repo::caldav::set_scheduling(
+                                conn,
+                                &connection,
+                                &owner,
+                                None,
+                                now_ms(),
+                            )?;
                             Ok(())
                         })
                         .await
@@ -30393,7 +30413,7 @@ mod invitation_tests {
                     addresses: vec!["me@test.dev".into()],
                 };
                 let connection = repo::caldav::get_connection(conn, 5)?.unwrap();
-                repo::caldav::set_scheduling(conn, &connection, &owner, now_ms())?;
+                repo::caldav::set_scheduling(conn, &connection, &owner, None, now_ms())?;
                 Ok(())
             })
             .await

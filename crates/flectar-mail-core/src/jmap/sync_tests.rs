@@ -12539,9 +12539,10 @@ async fn jmap_scheduling_is_for_the_users_mailto_identities() {
     ]);
     let mock = server.start().await;
     calendars_offered(&ctx, &mock).await;
-    let scheduling = super::super::calendars::scheduling(&mock.connected)
+    let (scheduling, state) = super::super::calendars::scheduling(&mock.connected)
         .await
         .unwrap();
+    assert_eq!(state.as_deref(), Some("identities-4"));
     assert!(scheduling.auto_schedule);
     assert_eq!(scheduling.addresses, ["alias@test.dev", "me@test.dev"]);
     let gets = mock.calls("ParticipantIdentity/get");
@@ -12550,7 +12551,7 @@ async fn jmap_scheduling_is_for_the_users_mailto_identities() {
     // A server that keeps no identities schedules for no one.
     for identities in [Some(Vec::new()), None] {
         calendars.lock().unwrap().identities = identities;
-        let scheduling = super::super::calendars::scheduling(&mock.connected)
+        let (scheduling, _) = super::super::calendars::scheduling(&mock.connected)
             .await
             .unwrap();
         assert!(!scheduling.auto_schedule);
@@ -12593,6 +12594,16 @@ async fn age_scheduling(ctx: &SyncCtx, connection: i64, ago: i64) {
         .unwrap();
 }
 
+use crate::caldav::task::Asking;
+
+/// Asks the server of the connection `cfg` whom it schedules for, when that
+/// is due as `asking` says, as its calendar task does.
+async fn refresh(ctx: &SyncCtx, mock: &Mock, cfg: &repo::caldav::ConnectionConfig, asking: Asking) {
+    crate::caldav::task::refresh_jmap_scheduling(&ctx.calendar_db, cfg, &mock.connected, asking)
+        .await
+        .unwrap();
+}
+
 /// The user's identity on the server, that it schedules for.
 fn my_identity() -> Value {
     json!({"id": "i1", "name": "Me", "calendarAddress": "mailto:me@test.dev", "isDefault": true})
@@ -12611,22 +12622,116 @@ async fn a_jmap_server_that_scheduled_for_no_one_is_asked_again_within_the_day()
     let mock = server.start().await;
     let connection = calendars_offered(&ctx, &mock).await;
     let cfg = connection_config(&ctx, connection).await;
-    crate::caldav::task::refresh_jmap_scheduling(&ctx.calendar_db, &cfg, &mock.connected)
-        .await
-        .unwrap();
+    refresh(&ctx, &mock, &cfg, Asking::Cycle).await;
     let (kept, _) = kept_scheduling(&ctx, connection).await.unwrap();
     assert!(!kept.auto_schedule);
     assert_eq!(mock.calls("ParticipantIdentity/get").len(), 1);
 
     calendars.lock().unwrap().identities = Some(vec![my_identity()]);
     age_scheduling(&ctx, connection, 2 * HOUR).await;
-    crate::caldav::task::refresh_jmap_scheduling(&ctx.calendar_db, &cfg, &mock.connected)
-        .await
-        .unwrap();
+    refresh(&ctx, &mock, &cfg, Asking::Cycle).await;
     assert_eq!(mock.calls("ParticipantIdentity/get").len(), 2);
     let (kept, _) = kept_scheduling(&ctx, connection).await.unwrap();
     assert!(kept.auto_schedule, "the empty answer was kept for the day");
     assert_eq!(kept.addresses, ["me@test.dev"]);
+    mock.task.abort();
+}
+
+/// A server whose participant identities changed may schedule for others
+/// than it said: a sync that finds them at another state has it asked
+/// again, however fresh its answer.
+#[tokio::test]
+async fn a_jmap_server_is_asked_again_when_its_participant_identities_change() {
+    let (_dir, ctx, _config) = fixture().await;
+    let (server, calendars) =
+        calendars_server(vec![writable_calendar("work", "Work", 1)], Vec::new());
+    calendars.lock().unwrap().identities = Some(vec![my_identity()]);
+    let mock = server.start().await;
+    let connection = calendars_offered(&ctx, &mock).await;
+    let cfg = connection_config(&ctx, connection).await;
+    calendar_sync(&ctx, &mock, connection).await;
+    refresh(&ctx, &mock, &cfg, Asking::Cycle).await;
+    let (kept, asked_at) = kept_scheduling(&ctx, connection).await.unwrap();
+    assert!(kept.auto_schedule);
+    let asks = || {
+        mock.calls("ParticipantIdentity/get")
+            .iter()
+            .filter(|get| get["ids"].is_null())
+            .count()
+    };
+    assert_eq!(asks(), 1);
+
+    // Unchanged, a sync leaves the answer be, and so does the next cycle.
+    calendar_sync(&ctx, &mock, connection).await;
+    let probes = mock.calls("ParticipantIdentity/get");
+    let probe = probes.last().unwrap();
+    assert_eq!(probe["ids"], json!([]), "the sync asks only for the state");
+    assert_eq!(kept_scheduling(&ctx, connection).await.unwrap().1, asked_at);
+    refresh(&ctx, &mock, &cfg, Asking::Cycle).await;
+    assert_eq!(asks(), 1);
+
+    // Once the user's address is no longer among them, the next cycle
+    // asks, and the server is known to schedule for no one.
+    calendars.lock().unwrap().identities = Some(Vec::new());
+    calendar_sync(&ctx, &mock, connection).await;
+    refresh(&ctx, &mock, &cfg, Asking::Cycle).await;
+    assert_eq!(asks(), 2);
+    let (kept, _) = kept_scheduling(&ctx, connection).await.unwrap();
+    assert!(!kept.auto_schedule);
+    assert!(kept.addresses.is_empty());
+    mock.task.abort();
+}
+
+/// Before a meeting with guests is made, a server that said a few minutes
+/// ago or more that it schedules for no one is asked again, so that it,
+/// rather than this app's mail, invites them once it has started to.
+#[tokio::test]
+async fn a_jmap_server_that_scheduled_for_no_one_is_asked_again_before_a_meeting() {
+    const MINUTE: i64 = 60 * 1_000;
+    let (_dir, ctx, _config) = fixture().await;
+    let (server, calendars) =
+        calendars_server(vec![writable_calendar("work", "Work", 1)], Vec::new());
+    calendars.lock().unwrap().identities = Some(Vec::new());
+    let mock = server.start().await;
+    let connection = calendars_offered(&ctx, &mock).await;
+    calendar_sync(&ctx, &mock, connection).await;
+    let cfg = connection_config(&ctx, connection).await;
+    let to_ask = || async {
+        ctx.calendar_db
+            .read(|conn| {
+                crate::caldav::task::to_ask_before_meeting(conn, 1, None, crate::models::now_ms())
+            })
+            .await
+            .unwrap()
+            .map(|cfg| cfg.id)
+    };
+    // Not before the server first said.
+    assert_eq!(to_ask().await, None);
+    refresh(&ctx, &mock, &cfg, Asking::Cycle).await;
+    assert_eq!(to_ask().await, None, "it just said");
+
+    calendars.lock().unwrap().identities = Some(vec![my_identity()]);
+    age_scheduling(&ctx, connection, 10 * MINUTE).await;
+    // The cycle keeps the answer for longer, the meeting doesn't.
+    refresh(&ctx, &mock, &cfg, Asking::Cycle).await;
+    assert!(
+        !kept_scheduling(&ctx, connection)
+            .await
+            .unwrap()
+            .0
+            .auto_schedule
+    );
+    assert_eq!(to_ask().await, Some(connection));
+    refresh(&ctx, &mock, &cfg, Asking::NewMeeting).await;
+    let (kept, _) = kept_scheduling(&ctx, connection).await.unwrap();
+    assert!(kept.auto_schedule);
+    assert_eq!(kept.addresses, ["me@test.dev"]);
+    // Nor is a server that schedules asked again for a meeting.
+    age_scheduling(&ctx, connection, 10 * MINUTE).await;
+    assert_eq!(to_ask().await, None);
+    let asked = mock.calls("ParticipantIdentity/get").len();
+    refresh(&ctx, &mock, &cfg, Asking::NewMeeting).await;
+    assert_eq!(mock.calls("ParticipantIdentity/get").len(), asked);
     mock.task.abort();
 }
 

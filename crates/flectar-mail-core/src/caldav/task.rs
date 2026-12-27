@@ -32,7 +32,16 @@ use super::route::PendingPush;
 use super::sync::{Synced, sync_connection};
 
 const COLLECTION_REFRESH_SECS: i64 = 6 * 60 * 60;
+/// How long a server's answer to whom it schedules for holds.
 const SCHEDULING_REFRESH_MS: i64 = 24 * 60 * 60 * 1_000;
+/// How long a JMAP server's answer that it schedules for no one holds: a
+/// server may start to, as when its administrator turns scheduling on, and
+/// meetings made meanwhile would invite their guests by this app's mail.
+const NO_SCHEDULING_REFRESH_MS: i64 = 60 * 60 * 1_000;
+/// How old a JMAP server's answer that it schedules for no one may be when a
+/// new meeting is to be made in one of its calendars, before it is asked
+/// again (see [`Asking::NewMeeting`]).
+const NO_SCHEDULING_BEFORE_MEETING_MS: i64 = 5 * 60 * 1_000;
 const MAX_ATTEMPTS: i64 = 8;
 /// How many files of calendar subscriptions are read side by side.
 const SUBSCRIPTIONS_AT_ONCE: usize = 4;
@@ -600,14 +609,53 @@ enum Session {
     },
 }
 
+/// Why a JMAP server is to be asked whom it schedules for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asking {
+    /// A sync of its calendars: when that is unknown, when its participant
+    /// identities changed since it said (see
+    /// [`repo::caldav::identities_seen`]), and when its answer is a day old,
+    /// or an hour when it scheduled for no one.
+    Cycle,
+    /// A meeting with guests is about to be made in one of its calendars,
+    /// whose invitations go by this app's mail when it doesn't schedule for
+    /// its organizer: when it said it schedules for no one a few minutes ago
+    /// or more.
+    NewMeeting,
+}
+
+/// Whether a JMAP server whose last answer to whom it schedules for is
+/// `known`, with when it was given, is to be asked again at `now`, as
+/// `asking` says.
+pub(crate) fn jmap_scheduling_due(
+    known: Option<&(super::discovery::Scheduling, i64)>,
+    now: i64,
+    asking: Asking,
+) -> bool {
+    match (known, asking) {
+        (None, Asking::Cycle) => true,
+        (None, Asking::NewMeeting) => false,
+        (Some((scheduling, checked_at)), asking) => {
+            let held_for = match (scheduling.auto_schedule, asking) {
+                (true, Asking::Cycle) => SCHEDULING_REFRESH_MS,
+                (true, Asking::NewMeeting) => return false,
+                (false, Asking::Cycle) => NO_SCHEDULING_REFRESH_MS,
+                (false, Asking::NewMeeting) => NO_SCHEDULING_BEFORE_MEETING_MS,
+            };
+            now - checked_at >= held_for
+        }
+    }
+}
+
 /// Ask the JMAP server of the connection `cfg`, signed in as `client`, the
 /// addresses it schedules for ([`crate::jmap::calendars::scheduling`]),
-/// when that is unknown or a day old, and keep its answer. Only a server
-/// that asks to wait is a failure.
+/// when that is due as `asking` says ([`jmap_scheduling_due`]), and keep its
+/// answer. Only a server that asks to wait is a failure.
 pub(crate) async fn refresh_jmap_scheduling(
     db: &Db,
     cfg: &ConnectionConfig,
     client: &ConnectedClient,
+    asking: Asking,
 ) -> Result<()> {
     let connection_id = cfg.id;
     let Ok(known) = db
@@ -616,12 +664,95 @@ pub(crate) async fn refresh_jmap_scheduling(
     else {
         return Ok(());
     };
-    let fresh = known.is_some_and(|(_, checked_at)| now_ms() - checked_at < SCHEDULING_REFRESH_MS);
-    if fresh {
+    if !jmap_scheduling_due(known.as_ref(), now_ms(), asking) {
         return Ok(());
     }
     let scheduling = crate::jmap::calendars::scheduling(client).await;
     keep_scheduling(db, cfg, scheduling).await
+}
+
+/// Before a meeting with guests is made in the calendar `calendar_id`, or
+/// the account's default calendar when None: asks its JMAP server again
+/// whom it schedules for when it said no one a few minutes ago or more (see
+/// [`Asking::NewMeeting`]), so that its invitations don't go by this app's
+/// mail for a server that has started to schedule since. Best effort, and
+/// for a few seconds at most: the meeting is made either way, by what is
+/// known then.
+pub(crate) async fn recheck_scheduling_for_meeting(
+    db: &Db,
+    mail_db: &Db,
+    credentials: &CredentialStoreHandle,
+    account_id: i64,
+    calendar_id: Option<i64>,
+) {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let due = db
+        .read(move |conn| to_ask_before_meeting(conn, account_id, calendar_id, now_ms()))
+        .await;
+    let cfg = match due {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::debug!(%error, "reading a calendar's scheduling failed");
+            return;
+        }
+    };
+    let asked = async {
+        let client = jmap_client(mail_db, credentials, cfg.account_id).await?;
+        refresh_jmap_scheduling(db, &cfg, &client, Asking::NewMeeting).await
+    };
+    match tokio::time::timeout(WAIT, asked).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(
+            connection_id = cfg.id,
+            %error,
+            "calendar connection could not be asked whether it schedules"
+        ),
+        Err(_) => tracing::debug!(
+            connection_id = cfg.id,
+            "calendar connection did not say in time whether it schedules"
+        ),
+    }
+}
+
+/// The JMAP connection to ask whom it schedules for at `now`, before a
+/// meeting with guests is made in the calendar `calendar_id`, or the
+/// default calendar of the account `account_id` when None (see
+/// [`Asking::NewMeeting`]). None when there is nothing to ask.
+pub(crate) fn to_ask_before_meeting(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+    calendar_id: Option<i64>,
+    now: i64,
+) -> Result<Option<ConnectionConfig>> {
+    let calendar = match calendar_id {
+        Some(id) => repo::caldav::get_calendar(conn, id)?,
+        None => repo::caldav::default_calendar(conn, account_id)?,
+    };
+    let Some(calendar) = calendar.filter(|calendar| calendar.kind == CalendarConnectionKind::Jmap)
+    else {
+        return Ok(None);
+    };
+    let known = repo::caldav::scheduling(conn, calendar.connection_id)?;
+    if !jmap_scheduling_due(known.as_ref(), now, Asking::NewMeeting) {
+        return Ok(None);
+    }
+    Ok(repo::caldav::get_connection(conn, calendar.connection_id)?.filter(|cfg| cfg.enabled))
+}
+
+/// A JMAP session of the server of the account `account_id`, signed in as
+/// its mail is.
+async fn jmap_client(
+    mail_db: &Db,
+    credentials: &CredentialStoreHandle,
+    account_id: i64,
+) -> Result<ConnectedClient> {
+    let config = mail_db
+        .read(move |conn| repo::accounts::get_config(conn, account_id))
+        .await?
+        .filter(|config| config.mail_protocol == MailProtocol::Jmap)
+        .ok_or_else(|| CoreError::Jmap("the account no longer reads its mail over JMAP".into()))?;
+    crate::jmap::client::connect_signed_in(mail_db, credentials, &config).await
 }
 
 /// Keeps what the server of the connection `cfg` said of its scheduling,
@@ -629,16 +760,24 @@ pub(crate) async fn refresh_jmap_scheduling(
 async fn keep_scheduling(
     db: &Db,
     cfg: &ConnectionConfig,
-    asked: Result<super::discovery::Scheduling>,
+    asked: Result<(super::discovery::Scheduling, Option<String>)>,
 ) -> Result<()> {
     let connection_id = cfg.id;
     match asked {
-        Ok(scheduling) => {
+        Ok((scheduling, state)) => {
             // Not if the user changed whom the connection signs in as
             // meanwhile: its next sync asks again.
             let asked = cfg.clone();
             let stored = db
-                .write(move |conn| repo::caldav::set_scheduling(conn, &asked, &scheduling, now_ms()))
+                .write(move |conn| {
+                    repo::caldav::set_scheduling(
+                        conn,
+                        &asked,
+                        &scheduling,
+                        state.as_deref(),
+                        now_ms(),
+                    )
+                })
                 .await;
             if let Err(error) = stored {
                 tracing::warn!(
@@ -695,15 +834,7 @@ async fn sign_in(
             Ok(Session::Graph { token })
         }
         CalendarConnectionKind::Jmap => {
-            let account_id = cfg.account_id;
-            let config = mail_db
-                .read(move |conn| repo::accounts::get_config(conn, account_id))
-                .await?
-                .filter(|config| config.mail_protocol == MailProtocol::Jmap)
-                .ok_or_else(|| {
-                    CoreError::Jmap("the account no longer reads its mail over JMAP".into())
-                })?;
-            let client = crate::jmap::client::connect_signed_in(mail_db, credentials, &config)
+            let client = jmap_client(mail_db, credentials, cfg.account_id)
                 .await
                 .map_err(jmap_sign_in_failure)?;
             Ok(Session::Jmap {
@@ -1397,7 +1528,7 @@ impl Cycle<'_> {
     async fn refresh_scheduling(&self, cfg: &ConnectionConfig, session: &Session) -> Result<()> {
         let transport = match session {
             Session::Jmap { client } => {
-                return refresh_jmap_scheduling(self.db, cfg, client).await;
+                return refresh_jmap_scheduling(self.db, cfg, client, Asking::Cycle).await;
             }
             Session::Dav {
                 transport,
@@ -1430,7 +1561,8 @@ impl Cycle<'_> {
         };
         let scheduling =
             super::discovery::scheduling(transport, &calendar.url, cfg.principal_url.as_deref())
-                .await;
+                .await
+                .map(|scheduling| (scheduling, None));
         keep_scheduling(self.db, cfg, scheduling).await
     }
 
@@ -2208,6 +2340,35 @@ mod tests {
         assert!(!elsewhere.reaches("https://caldav.example.com/123/calendars/work/"));
         assert!(elsewhere.reaches(principal));
         assert!(!transport(None).reaches(calendar));
+    }
+
+    #[test]
+    fn a_jmap_answer_of_no_scheduling_holds_for_less_than_one_of_some() {
+        use super::super::discovery::Scheduling;
+        const MINUTE: i64 = 60 * 1_000;
+        let now = 100 * 24 * 60 * MINUTE;
+        let some = Scheduling {
+            auto_schedule: true,
+            addresses: vec!["me@test.dev".into()],
+        };
+        let none = Scheduling::default();
+        let due = |scheduling: &Scheduling, age: i64, asking| {
+            jmap_scheduling_due(Some(&(scheduling.clone(), now - age)), now, asking)
+        };
+        assert!(jmap_scheduling_due(None, now, Asking::Cycle));
+        assert!(!jmap_scheduling_due(None, now, Asking::NewMeeting));
+        // Some: a day, whatever the meeting.
+        assert!(!due(&some, 23 * 60 * MINUTE, Asking::Cycle));
+        assert!(due(&some, 24 * 60 * MINUTE, Asking::Cycle));
+        assert!(!due(&some, 48 * 60 * MINUTE, Asking::NewMeeting));
+        // No one: an hour, and a few minutes before a meeting.
+        assert!(!due(&none, 59 * MINUTE, Asking::Cycle));
+        assert!(due(&none, 60 * MINUTE, Asking::Cycle));
+        assert!(!due(&none, 4 * MINUTE, Asking::NewMeeting));
+        assert!(due(&none, 5 * MINUTE, Asking::NewMeeting));
+        // Asked again once its identities changed (see
+        // `repo::caldav::identities_seen`).
+        assert!(due(&some, now, Asking::Cycle));
     }
 
     #[test]
