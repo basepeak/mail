@@ -107,6 +107,8 @@ async fn fixture_answering(answer: Answer, history: MailHistory) -> Fixture {
     let session = Session {
         client: super::Mailbox::open(&ctx, &config).await.unwrap(),
         folders: None,
+        rounds: HashMap::new(),
+        waited: None,
     };
     let events = ctx.bus.subscribe();
     Fixture {
@@ -1207,6 +1209,57 @@ async fn an_exchange_body_that_failed_to_download_says_so() {
     fixture.assert_failed(BodyFailure::Failed).await;
 }
 
+/// An attachment nobody waits for anymore doesn't hold up what is opened
+/// next (#1701).
+#[tokio::test]
+async fn issue_1701_an_exchange_attachment_nobody_waits_for_makes_way() {
+    use crate::sync::body_failures::testing;
+    let mut fixture = testing::refused("exchange", true).await;
+    // A server that takes the connection and never answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    fixture.config.ews_url = format!("https://{address}/EWS/Exchange.asmx");
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    fixture
+        .ctx
+        .db
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO attachments (id, message_id, part_id) VALUES (7, ?1, '2')",
+                [testing::MESSAGE],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (tx, requests) = mpsc::channel(1);
+    let (complete, waiting) = oneshot::channel();
+    tx.try_send(PriorityFetchCmd::Attachment {
+        attachment_id: 7,
+        complete,
+    })
+    .unwrap();
+    drop(tx);
+    let worker = tokio::spawn(body_actor(
+        fixture.ctx.clone(),
+        fixture.config.clone(),
+        requests,
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!worker.is_finished());
+    drop(waiting);
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("the worker waits for an attachment nobody wants")
+        .unwrap();
+    silent.abort();
+}
+
 /// A message moves while its body downloads, which gives it a new id. It is
 /// read again under that one. If it moves then too, it isn't left loading,
 /// which would hold up the messages after it (#1181).
@@ -1348,6 +1401,41 @@ async fn a_pass_of_what_events_named_reads_only_those_folders() {
     assert_eq!(fixture.messages().await.len(), 3);
 }
 
+/// The worker syncs the folders the store says, though the settings sent to
+/// it are older and leave one out.
+#[tokio::test]
+async fn a_pass_uses_the_stored_choice_of_folders() {
+    let mailbox = Mailbox::new();
+    mailbox.add_folder("f-projects", ROOT, "Projects");
+    mailbox.add_item(Mail::message("m-1", "f-projects", "Plans", &ago(0)));
+    let fixture = fixture(&mailbox).await;
+    let config = fixture.config.clone();
+    let mut sent = config.settings.clone();
+    sent.unsynced_folders.insert("Projects".into());
+    let (_settings, settings_rx) = watch::channel(sent);
+    let (_commands, rx) = mpsc::channel(8);
+    let (_bodies, body_rx) = mpsc::channel(8);
+    let tasks = spawn(
+        fixture.ctx.clone(),
+        config,
+        rx,
+        body_rx,
+        settings_rx,
+        FolderChecks::default(),
+        mpsc::channel(1).0.downgrade(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while fixture.messages().await != [kept("Projects", "Plans", false, false)] {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the folder was never synced");
+    for task in tasks {
+        task.abort();
+    }
+}
+
 /// The worker with push on: the server's events bring mail in without a
 /// check, with passes of the folder they name.
 #[tokio::test]
@@ -1359,6 +1447,7 @@ async fn pushed_mail_comes_in_without_a_check() {
     let mut config = fixture.config.clone();
     config.settings.push = true;
     config.settings.check_interval = crate::models::CheckInterval::Minutes(60);
+    crate::db::testutil::store_settings(&fixture.ctx.db, &config).await;
     let (_settings, settings_rx) = watch::channel(config.settings.clone());
     let (commands, rx) = mpsc::channel(8);
     let (_bodies, body_rx) = mpsc::channel(8);
@@ -1456,6 +1545,7 @@ async fn an_exchange_account_is_back_soon_after_its_server() {
     let server = crate::sync::outage::Outage::start().await;
     let fixture = fixture(&Mailbox::new()).await;
     let config = at_port(&fixture.config, server.port);
+    crate::db::testutil::store_settings(&fixture.ctx.db, &config).await;
     let (commands, rx) = mpsc::channel(8);
     let (_bodies, body_rx) = mpsc::channel(8);
     let (_settings, settings_rx) = watch::channel(config.settings.clone());
@@ -1469,7 +1559,7 @@ async fn an_exchange_account_is_back_soon_after_its_server() {
         mpsc::channel(1).0.downgrade(),
     );
     server
-        .passes(&fixture.ctx.db, || {
+        .passes(&fixture.ctx, fixture.config.id, || {
             commands.try_send(SyncCmd::RunActions).unwrap()
         })
         .await;
@@ -1483,6 +1573,7 @@ async fn an_exchange_account_tries_once_the_network_is_back() {
     let server = crate::sync::outage::Outage::start().await;
     let fixture = fixture(&Mailbox::new()).await;
     let config = at_port(&fixture.config, server.port);
+    crate::db::testutil::store_settings(&fixture.ctx.db, &config).await;
     let (commands, rx) = mpsc::channel(8);
     let (_bodies, body_rx) = mpsc::channel(8);
     let (_settings, settings_rx) = watch::channel(config.settings.clone());
@@ -1517,10 +1608,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(fixture: &Fixture) -> Self {
+    async fn start<T>(fixture: &Fixture<T>) -> Self {
         let mut config = fixture.config.clone();
         config.settings.push = false;
         config.settings.check_interval = CheckInterval::Manual;
+        crate::db::testutil::store_settings(&fixture.ctx.db, &config).await;
         let (commands, rx) = mpsc::channel(32);
         let (_bodies, body_rx) = mpsc::channel(8);
         let (_settings, settings_rx) = watch::channel(config.settings.clone());
@@ -1609,7 +1701,7 @@ async fn only_a_server_that_is_there_uses_up_the_tries_of_a_change() {
     mailbox.go_away_for(&everything);
     tokio::time::pause();
     let mut events = fixture.ctx.bus.subscribe();
-    let worker = Worker::start(&fixture);
+    let worker = Worker::start(&fixture).await;
     for _ in 0..12 {
         at_this_moment(a_pass(&mut events, false)).await;
         at_this_moment(all_due(&fixture)).await;
@@ -1626,7 +1718,7 @@ async fn only_a_server_that_is_there_uses_up_the_tries_of_a_change() {
     // Now it is there, and fails over the move alone.
     mailbox.go_away_for(&["MoveItem"]);
     fixture.act(second, ActionKind::Star, None).await;
-    let worker = Worker::start(&fixture);
+    let worker = Worker::start(&fixture).await;
     let tries = async || {
         let read = fixture.ctx.db.read(move |conn| {
             Ok(conn.query_row(
@@ -1674,7 +1766,7 @@ async fn a_change_behind_one_without_an_answer_goes_at_once() {
     let marked = fixture.message_id("m-1").await.unwrap();
     let moved = fixture.message_id("m-2").await.unwrap();
     let mut events = fixture.ctx.bus.subscribe();
-    let worker = Worker::start(&fixture);
+    let worker = Worker::start(&fixture).await;
     let first_pass = tokio::time::timeout(A_LONG_TIME, a_pass(&mut events, true));
     first_pass.await.expect("the first pass");
 
@@ -1714,7 +1806,7 @@ async fn changes_without_an_answer_bring_no_pass_after_pass() {
     }
     mailbox.go_away_for(&["UpdateItem", "MoveItem"]);
     let mut events = fixture.ctx.bus.subscribe();
-    let _worker = Worker::start(&fixture);
+    let _worker = Worker::start(&fixture).await;
     let pass = tokio::time::timeout(A_LONG_TIME, a_pass(&mut events, true));
     pass.await.expect("the pass");
     // Time for another, should it follow.
@@ -1739,6 +1831,7 @@ async fn a_pass_widened_to_every_folder_stays_so_after_a_wait() {
 
     let mut config = fixture.config.clone();
     config.settings.check_interval = CheckInterval::Manual;
+    crate::db::testutil::store_settings(&fixture.ctx.db, &config).await;
     let (commands, rx) = mpsc::channel(32);
     let (_settings, settings_rx) = watch::channel(config.settings.clone());
     let (wake, woken) = mpsc::channel(1);
@@ -1795,6 +1888,92 @@ async fn a_pass_widened_to_every_folder_stays_so_after_a_wait() {
     commands.try_send(check).unwrap();
     pass().await;
     assert_eq!(trees(), before + 2, "the pass after it");
+    worker.abort();
+}
+
+/// An event names another folder, and the server asks the pass that reads it
+/// to wait. The pass after the wait reads the Inbox as well, so agents hear
+/// that the account is up to date again. Later ones don't.
+#[tokio::test]
+async fn a_pass_of_another_folder_reads_the_inbox_too_after_a_wait() {
+    let mailbox = Mailbox::new();
+    let mut fixture = fixture(&mailbox).await;
+    fixture.pass().await;
+    let id = fixture.config.id;
+    let mut config = fixture.config.clone();
+    config.settings.check_interval = CheckInterval::Manual;
+    crate::db::testutil::store_settings(&fixture.ctx.db, &config).await;
+    let (commands, rx) = mpsc::channel(32);
+    let (_settings, settings_rx) = watch::channel(config.settings.clone());
+    let (wake, woken) = mpsc::channel(1);
+    let pushed = push::Shared::default();
+    let signal = Signal {
+        signed_in: watch::channel(false).0,
+        woken,
+        pushed: Arc::clone(&pushed),
+        sends: mpsc::channel(1).0.downgrade(),
+    };
+    let mut events = fixture.ctx.bus.subscribe();
+    // A stand-in for the calendars' task, which would take the refusal below.
+    let _calendars = fixture.ctx.calendars.watch(id).await;
+    let checks = FolderChecks::default();
+    let worker = actor(fixture.ctx.clone(), config, rx, settings_rx, checks, signal);
+    let worker = tokio::spawn(worker);
+    let mut pass = async || {
+        let pass = tokio::time::timeout(A_LONG_TIME, a_pass(&mut events, true));
+        pass.await.expect("a pass");
+    };
+    let push = || {
+        let mut pushed = pushed.lock().unwrap();
+        assert!(pushed.changes.folders.insert("f-junk".into()));
+        wake.try_send(()).unwrap();
+    };
+    let caught_up = async || {
+        let synced = fixture
+            .ctx
+            .db
+            .read(|conn| repo::accounts::caught_up(conn))
+            .await;
+        synced.unwrap()[&id] >= fixture.ctx.sync_baseline.of(id)
+    };
+    let trees = || mailbox.requests("SyncFolderHierarchy").len();
+    // The folders read since the first `seen` requests.
+    let read_since = |seen: usize| {
+        let requests = mailbox.requests("SyncFolderItems").split_off(seen);
+        ["f-inbox", "f-junk"].map(|folder| {
+            let named = format!(r#"Id="{folder}""#);
+            requests.iter().any(|request| request.contains(&named))
+        })
+    };
+    let requests = || mailbox.requests("SyncFolderItems").len();
+    pass().await;
+    assert!(caught_up().await);
+
+    let (tree, seen) = (trees(), requests());
+    mailbox.refuse("SyncFolderItems", "ErrorServerBusy");
+    push();
+    let pace = fixture.ctx.pace.account(id);
+    let asked_to_wait = async {
+        while pace.paused().is_none() || caught_up().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let asked_to_wait = tokio::time::timeout(A_LONG_TIME, asked_to_wait).await;
+    asked_to_wait.expect("the server's wait");
+    assert_eq!(read_since(seen), [false, true]);
+    let seen = requests();
+    // The wait ends while the device sleeps, and the worker looks again.
+    crate::net::sleep_for(Duration::from_secs(24 * 3600));
+    commands.try_send(SyncCmd::RunActions).unwrap();
+    pass().await;
+    assert_eq!(read_since(seen), [true, true]);
+    assert!(caught_up().await);
+
+    let seen = requests();
+    push();
+    pass().await;
+    assert_eq!(read_since(seen), [false, true]);
+    assert_eq!(trees(), tree, "no pass of everything");
     worker.abort();
 }
 

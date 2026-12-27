@@ -4,7 +4,7 @@
 //! main window free to read mail or start another message.
 
 use super::*;
-use crate::mail::{DraftRefused, NotQueued};
+use crate::mail::{DraftRefused, NotQueued, NotSent};
 use crate::rich_compose::{EditMark, EditState, PastedLayout};
 use flectar_mail_core::models::{
     Address, AttachmentMeta, AutomaticCopies, CancelledSend, Importance, SaveDraftArgs,
@@ -15,6 +15,12 @@ use slint::SharedString;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use std::rc::Weak;
 
+#[cfg(all(test, desktop))]
+mod cursor_tests;
+mod draft_text;
+mod find;
+#[cfg(all(test, desktop))]
+mod foreign_draft_tests;
 mod forward;
 mod kept;
 #[cfg(all(test, desktop))]
@@ -26,8 +32,15 @@ mod originals;
 mod photos;
 mod placeholders;
 mod plain_text;
+mod reader_reply;
+#[cfg(all(test, desktop))]
+mod reader_reply_tests;
+#[cfg(all(test, desktop))]
+mod send_question_tests;
 mod signature_search;
 mod suggestions;
+mod template_from_message;
+mod text_field;
 pub(crate) use kept::{OwnSave, tell_what_came_back};
 #[cfg(mobile)]
 pub(crate) use kept::{app_came_back, app_left_the_front, app_was_hidden};
@@ -35,7 +48,10 @@ pub(crate) use message_spelling::spelling_changed;
 use message_spelling::{MessageSpelling, apply_spelling_state};
 use photos::MessagePhotos;
 use plain_text::PlainEdit;
+pub(crate) use reader_reply::*;
 use signature_search::SignatureSearch;
+#[cfg(desktop)]
+pub(crate) use template_from_message::attach as attach_template_from_message;
 
 thread_local! {
     static COMPOSERS: RefCell<Option<Rc<Composers>>> = const { RefCell::new(None) };
@@ -84,6 +100,18 @@ struct EditedQuote {
     mark: EditMark,
 }
 
+type WaitingChange = Box<dyn FnOnce(&Rc<ComposeSession>)>;
+
+/// What sending asks before the message goes, and what it was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SendQuestion {
+    /// "files" for those that aren't here, or "subject" or "attachment", as
+    /// [`ComposeSession::send_check`] says.
+    check: &'static str,
+    /// The time picked for the message, or `None` to send it now.
+    send_at: Option<i64>,
+}
+
 /// One message being written.
 pub(super) struct ComposeSession {
     /// The session itself, for timers and tasks that finish after a callback returns.
@@ -109,6 +137,9 @@ pub(super) struct ComposeSession {
     next_link: Cell<u64>,
     /// Files of the forwarded message that aren't here yet, which sending waits for.
     originals: RefCell<Vec<originals::Original>>,
+    /// The network came back while some of them were on their way, or before the user answered
+    /// what sending asks.
+    network_came_back: Cell<bool>,
     link_timer: Timer,
     /// Bumped when the message is cleared, so a file picker or a download of
     /// the original's files that finishes later attaches to nothing.
@@ -123,6 +154,11 @@ pub(super) struct ComposeSession {
     contact_lookup: company_directory::Lookup,
     /// The translation the Translate dialog waits for.
     translation: RefCell<Option<tokio::task::AbortHandle>>,
+    /// Google Translate makes that translation.
+    google_translates: Cell<bool>,
+    /// What Google Translate wrote for this message. Its badge shows while one of them stands
+    /// in the message as it came.
+    google_translations: RefCell<Vec<String>>,
     pub(super) intent: RefCell<ComposeIntent>,
     /// Keeps the saved draft this composer edits open, so that the files it
     /// opened stay for its own save when an agent replaces them (#1023).
@@ -142,6 +178,21 @@ pub(super) struct ComposeSession {
     edited_quote: RefCell<Option<EditedQuote>>,
     send_action: Cell<Option<i64>>,
     picking: Cell<bool>,
+    /// Changes from outside the text field, such as a picture that was picked, which wait
+    /// while an input method is still at a word there.
+    waiting_changes: RefCell<Vec<WaitingChange>>,
+    /// Whether they are being made.
+    making_waiting: Cell<bool>,
+    /// When a translation or an improvement that waited took the place of the text.
+    replaced_late: Cell<Option<Instant>>,
+    /// A change is being made at another place than the text field's cursor.
+    changing_elsewhere: Cell<bool>,
+    /// The text field has yet to hear where its cursor went.
+    field_behind: Cell<bool>,
+    /// The draft another app wrote that this composer opened.
+    foreign_draft: RefCell<Option<std::sync::Arc<draft_text::ForeignDraft>>>,
+    /// It opened with a draft as its IMAP server has it, never saved here.
+    servers_draft: Cell<bool>,
     /// Files dropped on the message, which go in together once the drop ends.
     dropped: RefCell<Vec<documents::ImportedDocument>>,
     /// The signature block this composer inserted, while the user has not
@@ -159,6 +210,8 @@ pub(super) struct ComposeSession {
     layout_pictures: RefCell<Vec<String>>,
     /// Bumped for each sending-account change; older results are dropped.
     preferences_generation: Cell<u64>,
+    /// The account's settings are being read.
+    preferences_loading: Cell<bool>,
     /// The copies mail from each of the sending account's identities starts
     /// with, by the identity's address in lowercase (#252).
     copies: RefCell<HashMap<String, AutomaticCopies>>,
@@ -190,13 +243,31 @@ pub(super) struct ComposeSession {
     /// Until the sending account's preference chooses how the message starts: whether it
     /// answers or forwards a plain-text message.
     format_pending: Cell<Option<bool>>,
+    /// The message is plain text only because the one it answers is.
+    plain_as_original: Cell<bool>,
     /// Closed, and waiting for the event loop to let its window go.
     disposed: Cell<bool>,
-    /// When the message goes out, once Schedule send picked a time; taken
-    /// by the save that schedules it.
-    send_at: Cell<Option<i64>>,
+    /// What sending asks, while its question is open.
+    send_question: Cell<Option<SendQuestion>>,
+    /// The files the user said it may go out without.
+    sent_without: RefCell<Vec<String>>,
     /// When the message reminds the user unless someone replies.
     remind_at: Cell<Option<i64>>,
+    /// What to do with a reply from the reader once the account's settings
+    /// are here.
+    reply_step: Cell<Option<ReplyStep>>,
+    /// The reply is written in the field under the message it answers, and the
+    /// window it is in isn't shown.
+    under: RefCell<Option<UnderMessage>>,
+    /// The original with its whole text and its images, while they are fetched
+    /// for a reply written there.
+    original_coming: RefCell<Option<tokio::sync::oneshot::Receiver<Option<ComposeSource>>>>,
+    /// Ends the wait for it of a reply that is to leave, after which it goes
+    /// without.
+    original_limit: slint::Timer,
+    original_waited: Cell<bool>,
+    /// Where the user's own text starts: after the original, in a reply below it.
+    own_text_at: Cell<usize>,
     /// The picker of the message's window of its own, which asks there.
     #[cfg(desktop)]
     window_picker: RefCell<Option<when_picker::PickerState>>,
@@ -223,6 +294,22 @@ pub(super) struct Asking {
 impl Asking {
     pub(super) fn reminds(&self) -> bool {
         self.what == TimeFor::Remind
+    }
+
+    /// Whether it asks when the message of `session` goes out.
+    pub(super) fn schedules(&self, session: &ComposeSession) -> bool {
+        self.what == TimeFor::Send
+            && self
+                .session
+                .upgrade()
+                .is_some_and(|asks| std::ptr::eq(&*asks, session))
+    }
+}
+
+/// The picker closed without an answer to `asking`.
+pub(super) fn dismissed(asking: &Asking) {
+    if let Some(session) = asking.session.upgrade() {
+        session.heed_network_back();
     }
 }
 
@@ -361,6 +448,7 @@ pub(super) fn install(
         }
     });
 
+    template_from_message::install(app);
     let weak = Rc::downgrade(&composers);
     app.on_open_compose(move |to| {
         if let Some(composers) = weak.upgrade()
@@ -544,12 +632,27 @@ pub(super) fn open_new_window(app: &AppWindow) {
 pub(super) fn message_windows() -> Vec<ComposerWindow> {
     with_composers(|composers| {
         let sessions = composers.sessions.borrow();
-        let open = sessions.iter().filter(|session| !session.disposed.get());
+        let open = sessions
+            .iter()
+            .filter(|session| !session.disposed.get() && !session.is_under_message());
         open.filter_map(|session| match session.host()? {
             HostRef::Window(window) => Some(window),
             HostRef::Main(_) => None,
         })
         .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Whether the keyboard is in a message that has a window of its own.
+#[cfg(desktop)]
+pub(super) fn own_window_has_focus() -> bool {
+    with_composers(|composers| {
+        composers.sessions.borrow().iter().any(|session| {
+            matches!(session.host(), Some(HostRef::Window(window))
+                if !session.disposed.get()
+                    && i_slint_core::window::WindowInner::from_pub(window.window()).active())
+        })
     })
     .unwrap_or_default()
 }
@@ -561,7 +664,9 @@ pub(super) fn open_windows() -> usize {
             .sessions
             .borrow()
             .iter()
-            .filter(|session| !session.disposed.get() && !session.is_in_app())
+            .filter(|session| {
+                !session.disposed.get() && !session.is_in_app() && !session.is_under_message()
+            })
             .count()
     })
     .unwrap_or_default()
@@ -610,6 +715,8 @@ pub(super) fn accounts_changed(app: &AppWindow) {
             }
         }
     });
+    // The field under a message says where its reply comes from.
+    crate::quick_reply::accounts_changed();
 }
 
 /// The composers that wait for one of the sends `action_ids` close, and the
@@ -725,8 +832,12 @@ fn should_save_on_quit(current: &OpenedDraft, opened: Option<&OpenedDraft>) -> b
 }
 
 /// The application is ending. A message someone was writing, in the main
-/// window or one of its own, goes to Drafts: nothing else would keep it.
-pub(super) fn save_open_messages() {
+/// window or one of its own, goes to Drafts: nothing else would keep it. What
+/// replies quote may take `limit` to come.
+pub(super) fn save_open_messages(limit: std::time::Duration) {
+    crate::quick_reply::finish_words();
+    // Replies whose originals are on their way wait for them together.
+    let originals_until = std::time::Instant::now() + limit.min(mail::COMPOSE_IMAGES_WAIT);
     with_composers(|composers| {
         let sessions = composers.sessions.borrow().clone();
         for session in sessions {
@@ -741,6 +852,12 @@ pub(super) fn save_open_messages() {
                 continue;
             };
             crate::input_method::finish_word(host.window());
+            session.make_waiting_changes();
+            session.take_original_until(originals_until);
+            // A reply that waited in Send goes out, as every other send does.
+            if session.sends_waiting_reply() {
+                continue;
+            }
             let ui = host.ui();
             let body = ui.get_body();
             if !session.should_save_on_quit(&ui, &body) {
@@ -928,6 +1045,7 @@ pub(super) fn services_changed() {
                 ui.set_improve_shown(crate::ai_features::ready());
                 ui.set_ai_prompts(crate::ai_features::prompt_names());
                 ui.set_translate_shown(crate::translation::ready());
+                ui.set_translate_with_google(crate::translation::with_google());
             }
         }
     });
@@ -940,6 +1058,34 @@ pub(super) fn services_changed() {
 fn open_composer(ui: &ComposerUi<'_>) {
     ui.set_openings(ui.get_openings().wrapping_add(1));
     ui.set_open(true);
+}
+
+/// A file's name on one line, cut in its middle when it's long, so that its extension stays.
+fn short_name(name: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    const START: usize = 18;
+    const END: usize = 9;
+    let name = name.replace(char::is_control, " ");
+    let letters: Vec<_> = name.graphemes(true).collect();
+    if letters.len() <= START + 1 + END {
+        return name;
+    }
+    let start = letters[..START].concat();
+    let end = letters[letters.len() - END..].concat();
+    format!("{}…{}", start.trim_end(), end.trim_start())
+}
+
+/// What the question before sending says of the files `names`: how many, the first three, and
+/// whether one of them may still come.
+fn send_check_files(names: &[String], retry: bool) -> SendCheckFiles {
+    let count = |number: usize| i32::try_from(number).unwrap_or(i32::MAX);
+    let shown: Vec<_> = names.iter().take(3).map(|name| short_name(name)).collect();
+    SendCheckFiles {
+        count: count(names.len()),
+        more: count(names.len() - shown.len()),
+        names: shown.join("\n").into(),
+        retry,
+    }
 }
 
 /// Everything a composer shows, for a message moving to another window.
@@ -959,9 +1105,12 @@ fn copy_composer(from: &ComposerUi<'_>, to: &ComposerUi<'_>) {
     to.set_attachment_size(from.get_attachment_size());
     to.set_attaching_files(from.get_attaching_files());
     to.set_links(from.get_links());
+    to.set_missing(from.get_missing());
     to.set_link_sharing(from.get_link_sharing());
     to.set_plain_text(from.get_plain_text());
     to.set_translate_shown(from.get_translate_shown());
+    to.set_translate_with_google(from.get_translate_with_google());
+    to.set_google_translations(from.get_google_translations());
     to.set_translate_choices(from.get_translate_choices());
     to.set_translate_index(from.get_translate_index());
     to.set_improve_shown(from.get_improve_shown());
@@ -1163,6 +1312,7 @@ impl Composers {
             links: RefCell::default(),
             next_link: Cell::new(0),
             originals: RefCell::default(),
+            network_came_back: Cell::new(false),
             link_timer: Timer::default(),
             generation: Cell::new(0),
             document: RefCell::default(),
@@ -1172,6 +1322,8 @@ impl Composers {
             contacts: RefCell::default(),
             contact_lookup: company_directory::Lookup::default(),
             translation: RefCell::default(),
+            google_translates: Cell::new(false),
+            google_translations: RefCell::default(),
             intent: RefCell::default(),
             draft_hold: RefCell::default(),
             kept: kept::Kept::default(),
@@ -1182,6 +1334,13 @@ impl Composers {
             edited_quote: RefCell::default(),
             send_action: Cell::new(None),
             picking: Cell::new(false),
+            waiting_changes: RefCell::default(),
+            making_waiting: Cell::default(),
+            replaced_late: Cell::default(),
+            changing_elsewhere: Cell::new(false),
+            field_behind: Cell::new(false),
+            foreign_draft: RefCell::default(),
+            servers_draft: Cell::default(),
             dropped: RefCell::default(),
             signature: RefCell::default(),
             signatures: RefCell::default(),
@@ -1190,6 +1349,7 @@ impl Composers {
             signature_target: RefCell::default(),
             layout_pictures: RefCell::default(),
             preferences_generation: Cell::new(0),
+            preferences_loading: Cell::new(false),
             copies: RefCell::default(),
             added_copies: RefCell::default(),
             sender_chosen: Cell::new(false),
@@ -1204,9 +1364,17 @@ impl Composers {
             opened_subject: RefCell::default(),
             opened_draft: RefCell::default(),
             format_pending: Cell::new(Some(false)),
+            plain_as_original: Cell::new(false),
             disposed: Cell::new(false),
-            send_at: Cell::new(None),
+            send_question: Cell::new(None),
+            sent_without: RefCell::default(),
             remind_at: Cell::new(None),
+            reply_step: Cell::new(None),
+            under: RefCell::default(),
+            original_coming: RefCell::default(),
+            original_limit: slint::Timer::default(),
+            original_waited: Cell::new(false),
+            own_text_at: Cell::new(0),
             #[cfg(desktop)]
             window_picker: RefCell::default(),
             #[cfg(desktop)]
@@ -1379,7 +1547,7 @@ impl Composers {
             return;
         }
         if let Some(session) = self.open_new(&app, "") {
-            session.place_files(files);
+            session.after_unfinished_word(move |session| session.place_files(files));
         }
     }
 
@@ -1395,35 +1563,45 @@ impl Composers {
     }
 
     /// Reply, forward or edit the message `reader` shows, with `reply`
-    /// written in a reply.
+    /// written in a reply. Returns the composer that answers or forwards it.
     fn compose_from(
         self: &Rc<Self>,
         app: &AppWindow,
         reader: ReaderKey,
         action: &str,
         reply: Option<&str>,
-    ) {
+    ) -> Option<Rc<ComposeSession>> {
         if action == "forward_attachment" {
             self.forward_shown_as_attachment(app, reader);
-            return;
+            return None;
         }
-        let session = self.open_from_message(app, reader, action);
-        if let (Some(session), Some(text)) = (session, reply) {
-            session.edit(|document| {
+        // What was written under the message goes on, rather than a second reply.
+        let written = matches!(action, "reply" | "reply_all")
+            .then(|| self.goes_on(reader, action == "reply_all"))
+            .flatten();
+        let session = match written {
+            Some(session) => session,
+            None => self.open_from_message(app, reader, action, None)?,
+        };
+        if let Some(text) = reply {
+            session.edit_outside_field(|document| {
                 document.update_selection(0, 0);
                 document.insert_text(&format!("{}\n", text.trim()))
             });
         }
+        Some(session)
     }
 
     /// Reply, reply all, forward, edit as new, or edit the selected draft.
     /// Opens the composer to answer, forward or edit the message `reader`
-    /// shows, and returns its session.
+    /// shows, and returns its session. A reply written under the message takes it
+    /// as it is stored, `under`, and its window isn't shown.
     fn open_from_message(
         self: &Rc<Self>,
         app: &AppWindow,
         reader: ReaderKey,
         action: &str,
+        under: Option<mail::StoredSource>,
     ) -> Option<Rc<ComposeSession>> {
         let (row, conversation_message_id) = self.shown_message(reader);
         let core = self.core();
@@ -1433,13 +1611,16 @@ impl Composers {
             ));
             return None;
         };
-        let Some(row) = row else {
+        // One written under a message answers that one, whatever is chosen.
+        if row.is_none() && under.is_none() {
             app.set_render_status(UiMessage::plain("Choose a message first."));
             return None;
-        };
+        }
 
         if action == "edit_draft" {
-            if let Some(draft) = crate::reader_host::shown_draft(&self.state, reader) {
+            if let Some(newest) = crate::reader_host::draft_beside(&self.state, reader) {
+                self.go_on_beside(&core, reader, newest);
+            } else if let Some(draft) = crate::reader_host::shown_draft(&self.state, reader) {
                 self.open_draft(app, &core, &draft, reader);
             }
             return None;
@@ -1447,16 +1628,24 @@ impl Composers {
 
         // Local mail is answered from an account.
         if self.state.borrow().connected_accounts.is_empty() {
-            app.set_render_status(UiMessage::plain("Add an account to send mail."));
+            crate::undo::tell(app, UiMessage::plain("Add an account to send mail."));
             return None;
         }
-        let source = match self
-            .runtime
-            .block_on(core.load_compose_source(&row, conversation_message_id))
-        {
+        // Of one written under the message, what is here of that so far.
+        let here = under.as_ref().map(|stored| Here {
+            text: stored.read,
+            images: !stored.lacks_images,
+        });
+        let loaded = match under {
+            Some(stored) => Ok(stored.source),
+            None => self
+                .runtime
+                .block_on(core.load_compose_source(row.as_ref()?, conversation_message_id)),
+        };
+        let source = match loaded {
             Ok(source) => source,
             Err(error) => {
-                app.set_render_status(UiMessage::detail("Could not open composer: {}", error));
+                crate::undo::tell(app, UiMessage::detail("Could not open composer: {}", error));
                 return None;
             }
         };
@@ -1486,7 +1675,19 @@ impl Composers {
             .filter(|host| answered == Some(i64::from(host.email().get_message_id())))
             .filter(|host| !(host.email().get_plain_text() && !source.text_body.trim().is_empty()))
             .filter(|_| !source.shows_messages)
-            .map(|host| host.ui().get_selected_plain_text())
+            .map(|host| {
+                if crate::translation::shown_html(source.message_id).is_none() {
+                    return host.ui().get_selected_plain_text().to_string();
+                }
+                // A translation isn't what the sender wrote, so their HTML
+                // is read as the reader would show it.
+                source
+                    .html_body
+                    .as_deref()
+                    .filter(|_| host.email().get_html_part())
+                    .and_then(|html| text_shown(&host, html))
+                    .unwrap_or_default()
+            })
             .unwrap_or_default();
         let prepared =
             match prepare_message_compose(&source, action, shown_text.as_str(), |message| {
@@ -1494,7 +1695,7 @@ impl Composers {
             }) {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    app.set_render_status(UiMessage::detail("Could not open composer: {}", error));
+                    crate::undo::tell(app, UiMessage::detail("Could not open composer: {}", error));
                     return None;
                 }
             };
@@ -1505,7 +1706,11 @@ impl Composers {
             return None;
         };
 
-        let session = self.start_for(app, reader)?;
+        let session = if here.is_some() {
+            self.start_under(app, reader, source.message_id)
+        } else {
+            self.start_for(app, reader)
+        }?;
         let host = session.host()?;
         let ui = host.ui();
         ui.set_account_id(account_id);
@@ -1548,6 +1753,17 @@ impl Composers {
             }
             split
         };
+        let left_out = if action == "edit_as_new" {
+            self.runtime.block_on(originals::pictures_left_out(
+                &core,
+                &source.pictures,
+                source.html_body.as_deref().unwrap_or_default(),
+                &session.document.borrow(),
+                quote.as_ref(),
+            ))
+        } else {
+            Vec::new()
+        };
         session.set_quote(&ui, prepared.quote.or(quote));
         // A message edited as new keeps the original's format; replies and forwards start as
         // the account's preference says once it's loaded, which may follow the original's.
@@ -1566,13 +1782,27 @@ impl Composers {
         if matches!(mode, "reply" | "reply_all" | "forward") {
             session.record_opened(&ui);
         }
+        if let Some(here) = here {
+            session.keep_original(&core, source, here);
+            return Some(session);
+        }
         #[cfg(desktop)]
         session.show_window();
+        let images = session.photos.image_bytes(&session.document.borrow());
+        if action == "edit_as_new" && images > MAX_COMPOSE_ATTACHMENT_BYTES {
+            ui.set_notice(
+                UiMessage::plain("Images and attachments can take up to 25 MB in all."),
+                true,
+            );
+        }
         // A forward, and a message edited as new, carry the original's files.
         if matches!(action, "forward" | "edit_as_new") {
             session.attach_originals(
                 &core,
-                originals::files_of(source.message_id, source.attachments),
+                originals::files_of(
+                    source.message_id,
+                    source.attachments.into_iter().chain(left_out),
+                ),
             );
         }
         // Until something in it changes, a message edited as new is the one it came from.
@@ -1942,37 +2172,12 @@ impl Composers {
             })
             .collect();
         apply_compose_files(&ui, &session.files.borrow());
-        // A draft saved as plain text has text and no HTML of its own.
-        let plain = crate::mail::own_html(draft.body_html.as_deref(), Some(&draft.body_text))
-            .is_none()
-            && !draft.body_text.trim().is_empty();
-        let quote = {
-            let mut document = session.document.borrow_mut();
-            // Files the draft sends by link come back as such.
-            let html = session.restore_links(draft.body_html.as_deref().unwrap_or_default());
-            let html = html.as_str();
-            // The HTML keeps the draft's formatting and the original it
-            // quotes; HTML that holds other text than the draft's opens as
-            // the plain text.
-            let split = ComposeQuote::split_saved(html, &draft.body_text, |own| {
-                if own.trim().is_empty() {
-                    document.load("", 0, 0);
-                    return Some(0);
-                }
-                document.load_html_start(own, &draft.body_text)
-            });
-            if split.is_none() && document.load_html(html, &draft.body_text).is_none() {
-                // Images the HTML no longer holds leave no mark in the text.
-                let text = draft
-                    .body_text
-                    .replace(crate::rich_compose::OBJECT_PLACEHOLDER, "");
-                let cursor = i32::try_from(text.len()).unwrap_or(i32::MAX);
-                document.load(&text, cursor, cursor);
-            }
-            split
-        };
-        session.set_quote(&ui, quote);
-        session.start_format(plain);
+        // Files the draft sends by link come back as such.
+        let html = session.restore_links(draft.body_html.as_deref().unwrap_or_default());
+        let opened = draft_text::open(&mut session.document.borrow_mut(), &html, &draft.body_text);
+        *session.foreign_draft.borrow_mut() = opened.foreign.map(std::sync::Arc::new);
+        session.set_quote(&ui, opened.quote);
+        session.start_format(opened.plain);
         *session.intent.borrow_mut() = ComposeIntent {
             mode: draft.mode,
             in_reply_to_message_id: draft.in_reply_to_message_id,
@@ -1984,6 +2189,16 @@ impl Composers {
             .zip(self.core())
             .map(|(draft_id, core)| core.file_core().hold_draft(draft_id));
         session.show(mode, Some(draft_sender_email));
+        let servers = draft
+            .draft_id
+            .zip(self.core())
+            .is_some_and(|(draft_id, core)| {
+                self.runtime
+                    .block_on(core.file_core().draft_is_the_servers(draft_id))
+                    .inspect_err(|error| tracing::warn!(%error, "whose text a draft has"))
+                    .unwrap_or_default()
+            });
+        session.servers_draft.set(servers);
         let may_be_out = draft
             .draft_id
             .zip(self.core())
@@ -2032,6 +2247,9 @@ impl Composers {
         if let Some(host) = session.host() {
             host.ui().set_sending(false);
         }
+        if update.result.is_err() {
+            session.show_whole(None);
+        }
         match update.result {
             Ok(()) => {
                 session.dispose();
@@ -2048,6 +2266,7 @@ impl Composers {
                         crate::undo::told_of_uncertain(update.action_id);
                     }
                 }
+                session.heed_network_back();
                 app.set_sync_status(message);
             }
         }
@@ -2061,6 +2280,53 @@ impl Composers {
                 apply_email_templates(&host.ui(), &templates);
             }
         }
+    }
+
+    /// Keep the template a user wrote, a new one when `id` is negative, and
+    /// show it in every composer. The error says why it can't be kept.
+    fn save_template(
+        &self,
+        id: i32,
+        name: &str,
+        shortcut: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), UiMessage> {
+        let name = name.trim();
+        let subject = subject.trim();
+        if name.is_empty() {
+            return Err(UiMessage::plain("Enter a template name."));
+        }
+        if subject.is_empty() && body.trim().is_empty() {
+            return Err(UiMessage::plain(
+                "Add a subject or message to the template.",
+            ));
+        }
+        let core = self.core().ok_or_else(|| {
+            UiMessage::plain("Connect an account before managing email templates.")
+        })?;
+        let shortcut = shortcut.trim().trim_start_matches('/').trim();
+        let saved = self
+            .runtime
+            .block_on(core.save_email_template(
+                (id >= 0).then_some(i64::from(id)),
+                name.to_owned(),
+                (!shortcut.is_empty()).then(|| shortcut.to_owned()),
+                (!subject.is_empty()).then(|| subject.to_owned()),
+                body.to_owned(),
+            ))
+            .map_err(|error| UiMessage::detail("Could not save email template: {}", error))?;
+        {
+            let mut templates = self.templates.borrow_mut();
+            if let Some(existing) = templates.iter_mut().find(|item| item.id == saved.id) {
+                *existing = saved;
+            } else {
+                templates.push(saved);
+            }
+        }
+        self.sort_templates();
+        self.apply_templates();
+        Ok(())
     }
 
     fn sort_templates(&self) {
@@ -2085,8 +2351,11 @@ impl ComposeSession {
 
     /// Whether a template is written over the message.
     pub(super) fn writes_template(&self) -> bool {
-        self.host()
-            .is_some_and(|host| host.ui().get_open() && host.global::<TemplateForm>().get_editing())
+        self.host().is_some_and(|host| {
+            let template = host.global::<TemplateForm>();
+            // One made from a message is written over the whole window.
+            host.ui().get_open() && template.get_editing() && !template.get_from_message()
+        })
     }
 
     fn ask_about_unsaved_form(&self, app: &AppWindow) -> Option<UnsavedForm> {
@@ -2157,6 +2426,9 @@ impl ComposeSession {
     /// main window's composer is a dialog in front of the mail, brought back
     /// up when minimized.
     fn bring_forward(&self) {
+        if let Some(session) = self.this.upgrade() {
+            session.show_whole(None);
+        }
         self.restore();
         #[cfg(desktop)]
         if let Some(HostRef::Window(window)) = self.host() {
@@ -2328,17 +2600,23 @@ impl ComposeSession {
         self.reset_send_checks();
         self.opened_subject.borrow_mut().clear();
         *self.opened_draft.borrow_mut() = None;
+        Self::reset_find(host);
         ui.set_send_check_open(false);
         ui.set_editor_tiles(ModelRc::default());
         apply_compose_files(&ui, &[]);
         ui.set_links(ModelRc::default());
+        ui.set_missing(ComposeMissing::default());
+        ui.set_files_added(0);
         ui.set_attaching_files(false);
         photos::apply_photos(&ui, &photos::PhotoSummary::default());
         ui.set_plain_text(false);
         ui.set_translate_shown(crate::translation::ready());
+        ui.set_translate_with_google(crate::translation::with_google());
         ui.set_translate_open(false);
         self.end_translation();
         ui.set_translating(false);
+        self.google_translations.borrow_mut().clear();
+        ui.set_google_translations(0);
         ui.set_improve_shown(crate::ai_features::ready());
         ui.set_ai_prompts(crate::ai_features::prompt_names());
         ui.set_improving(false);
@@ -2395,6 +2673,7 @@ impl ComposeSession {
         // Opening last focuses the first field and lays the editor out.
         open_composer(&ui);
         self.apply_document(&host);
+        crate::quick_reply::replies_changed();
     }
 
     /// Move this message from the main window into a window of its own.
@@ -2423,13 +2702,25 @@ impl ComposeSession {
         *self.host.borrow_mut() = window_host;
         self.connect();
         let opened_draft = self.opened_draft.borrow_mut().take();
+        let google_translations = self.google_translations.take();
         self.clear_fields(&main);
         *self.opened_draft.borrow_mut() = opened_draft;
+        *self.google_translations.borrow_mut() = google_translations;
         main.ui().set_open(false);
         #[cfg(desktop)]
         self.show_window();
-        // A window that never appears would keep the message out of reach.
         #[cfg(desktop)]
+        self.expect_window(&app);
+        // The surfaces draw again at the new window's scale factor.
+        self.editor.borrow_mut().reset();
+        *self.quote_renderer.borrow_mut() = None;
+        open_composer(&window.ui());
+        self.apply_document(&window);
+    }
+
+    /// A window that never appears would keep the message out of reach.
+    #[cfg(desktop)]
+    fn expect_window(self: &Rc<Self>, app: &AppWindow) {
         if app.window().has_winit_window() {
             let session = self.reference();
             Timer::single_shot(WINDOW_OPEN_TIMEOUT, move || {
@@ -2438,11 +2729,6 @@ impl ComposeSession {
                 }
             });
         }
-        // The surfaces draw again at the new window's scale factor.
-        self.editor.borrow_mut().reset();
-        *self.quote_renderer.borrow_mut() = None;
-        open_composer(&window.ui());
-        self.apply_document(&window);
     }
 
     /// The message's own window never appeared. The message comes back to
@@ -2461,8 +2747,8 @@ impl ComposeSession {
         }
         // One that is only late stays closed rather than opening empty.
         let _ = handle.hide();
-        let window = HostRef::Window(handle);
         if composers.in_app().is_some() {
+            let window = HostRef::Window(handle);
             let ui = window.ui();
             self.save(
                 ui.get_account_id(),
@@ -2482,11 +2768,32 @@ impl ComposeSession {
             });
             return;
         }
+        self.move_to_main(&app, &HostRef::Window(handle));
+        app.global::<ComposerUi>().set_notice(
+            UiMessage::plain("Could not open the message in its own window."),
+            true,
+        );
+        // A main window closed meanwhile may now end the app, which saves
+        // the message to Drafts.
+        window_controller::window_closed();
+    }
+
+    /// Moves the message from its own `window` into the main window, which has
+    /// room for it.
+    #[cfg(desktop)]
+    fn move_to_main(self: &Rc<Self>, app: &AppWindow, window: &HostRef) {
         let main = HostRef::Main(app.clone_strong());
         copy_composer(&window.ui(), &main.ui());
         copy_preferences(&window.preferences(), &main.preferences());
         // The Translate dialog doesn't move along.
         self.end_translation();
+        let (from, to) = (window.ui(), main.ui());
+        to.set_send_check(from.get_send_check());
+        to.set_send_check_keyword(from.get_send_check_keyword());
+        to.set_send_check_files(from.get_send_check_files());
+        to.set_send_check_open(from.get_send_check_open());
+        to.set_minimized(false);
+        to.set_maximized(false);
         self.host_id.set(self.host_id.get().wrapping_add(1));
         *self.host.borrow_mut() = Host::Main(app.as_weak());
         self.connect();
@@ -2494,13 +2801,6 @@ impl ComposeSession {
         *self.quote_renderer.borrow_mut() = None;
         open_composer(&main.ui());
         self.apply_document(&main);
-        main.ui().set_notice(
-            UiMessage::plain("Could not open the message in its own window."),
-            true,
-        );
-        // A main window closed meanwhile may now end the app, which saves
-        // the message to Drafts.
-        window_controller::window_closed();
     }
 
     /// Show the window this message is in and look after it, as each window
@@ -2517,6 +2817,7 @@ impl ComposeSession {
             return;
         }
         self.watch_window(handle);
+        window_controller::window_opened();
         match handle.show() {
             Ok(()) => crate::window_places::shown(crate::window_places::Kind::Composer, handle),
             Err(error) => host.ui().set_notice(
@@ -2539,7 +2840,7 @@ impl ComposeSession {
         window.window().on_winit_window_event(move |native, event| {
             use winit::event::WindowEvent;
             if !matches!(event, WindowEvent::RedrawRequested) {
-                crate::memory::release_free_heap_when_idle();
+                crate::memory::window_used();
             }
             if let WindowEvent::KeyboardInput { event, .. } = event
                 && event.state.is_pressed()
@@ -2642,6 +2943,8 @@ impl ComposeSession {
         }
         self.stop_keeping();
         self.end_translation();
+        self.waiting_changes.borrow_mut().clear();
+        *self.foreign_draft.borrow_mut() = None;
         self.files.borrow_mut().clear();
         self.attaching.set(0);
         self.own_files.set(0);
@@ -2649,6 +2952,7 @@ impl ComposeSession {
         // Files already shared stay so: a sent message links to them.
         self.links.borrow_mut().clear();
         self.originals.borrow_mut().clear();
+        self.network_came_back.set(false);
         self.link_timer.stop();
         self.templated.set(false);
         self.placeholder_warning.borrow_mut().clear();
@@ -2665,6 +2969,9 @@ impl ComposeSession {
         *self.intent.borrow_mut() = ComposeIntent::default();
         *self.draft_hold.borrow_mut() = None;
         *self.quote.borrow_mut() = None;
+        *self.original_coming.borrow_mut() = None;
+        self.original_limit.stop();
+        self.original_waited.set(false);
         *self.quote_renderer.borrow_mut() = None;
         *self.left_out_quote.borrow_mut() = None;
         *self.edited_quote.borrow_mut() = None;
@@ -2698,6 +3005,7 @@ impl ComposeSession {
                 .borrow_mut()
                 .retain(|open| !Rc::ptr_eq(open, &session));
             drop(session);
+            crate::quick_reply::replies_changed();
             window_controller::window_closed();
         });
     }
@@ -2779,6 +3087,11 @@ impl ComposeSession {
     /// Ask when the message goes out, or when it reminds the user, in the
     /// window that shows it.
     fn ask_time(self: &Rc<Self>, what: TimeFor) {
+        self.ask_time_saying(what, "");
+    }
+
+    /// As [`Self::ask_time`], with what was wrong with the time picked before.
+    fn ask_time_saying(self: &Rc<Self>, what: TimeFor, error: &str) {
         let (Some(composers), Some(host)) = (self.composers(), self.host()) else {
             return;
         };
@@ -2791,19 +3104,39 @@ impl ComposeSession {
         };
         // "Don't remind me" ends a reminder already set.
         let droppable = what == TimeFor::Remind && self.remind_at.get().is_some();
-        match &host {
+        self.with_picker(&host, |ui, picker| {
+            when_picker::ask(ui, picker, asking, droppable);
+            ui.set_error(error.into());
+        });
+    }
+
+    /// What `act` does with the picker of the window that shows the message.
+    fn with_picker<R>(
+        &self,
+        host: &HostRef,
+        act: impl FnOnce(&WhenUi<'_>, &when_picker::PickerState) -> R,
+    ) -> Option<R> {
+        match host {
             HostRef::Main(main) => {
-                if let Some(picker) = when_picker::main_picker() {
-                    when_picker::ask(&main.global::<WhenUi>(), &picker, asking, droppable);
-                }
+                let picker = when_picker::main_picker()?;
+                Some(act(&main.global::<WhenUi>(), &picker))
             }
             #[cfg(desktop)]
             HostRef::Window(window) => {
-                if let Some(picker) = self.window_picker.borrow().as_ref() {
-                    when_picker::ask(&window.global::<WhenUi>(), picker, asking, droppable);
-                }
+                let picker = self.window_picker.borrow();
+                Some(act(&window.global::<WhenUi>(), picker.as_ref()?))
             }
         }
+    }
+
+    /// Whether the user is asked something the message goes out with: the question of sending,
+    /// or its time.
+    fn asks_to_send(&self) -> bool {
+        self.send_question.get().is_some()
+            || self.host().is_some_and(|host| {
+                self.with_picker(&host, |ui, picker| when_picker::schedules(ui, picker, self))
+                    .unwrap_or_default()
+            })
     }
 
     /// The picker's answer for this message.
@@ -2837,22 +3170,14 @@ impl ComposeSession {
                         UiMessage::plain("Choose a reminder after the time the message goes out."),
                         true,
                     );
+                    self.heed_network_back();
                     return;
                 }
-                self.send_at.set(Some(at.timestamp_millis()));
-                self.save(
-                    ui.get_account_id(),
-                    &ui.get_to(),
-                    &ui.get_cc(),
-                    &ui.get_bcc(),
-                    &ui.get_subject(),
-                    &ui.get_body(),
-                    true,
-                );
-                self.send_at.set(None);
+                self.send_shown(&ui, Some(at.timestamp_millis()));
             }
             (TimeFor::Send, None) => {}
         }
+        self.heed_network_back();
     }
 
     /// Connect this composer's window to the session.
@@ -2860,6 +3185,7 @@ impl ComposeSession {
         let Some(host) = self.host() else {
             return;
         };
+        self.connect_find(&host);
         let ui = host.ui();
         let weak = self.reference();
         ui.on_changed(move || {
@@ -2909,6 +3235,12 @@ impl ComposeSession {
             *self.window_picker.borrow_mut() = Some(when_picker::attach(window));
         }
         let weak = self.reference();
+        ui.on_retry_files(move || {
+            if let Some(session) = weak.upgrade() {
+                session.retry_originals();
+            }
+        });
+        let weak = self.reference();
         ui.on_answer_send_check(move |answer| {
             if let Some(session) = weak.upgrade() {
                 session.answer_send_check(&answer);
@@ -2937,6 +3269,11 @@ impl ComposeSession {
             if let Some(session) = weak.upgrade() {
                 session.translate(index, &body, anchor, cursor);
             }
+        });
+        let weak = self.reference();
+        ui.on_google_translation_stands(move |body| {
+            weak.upgrade()
+                .is_some_and(|session| session.google_translation_stands(&body))
         });
         let weak = self.reference();
         ui.on_translate_cancelled(move || {
@@ -3277,7 +3614,7 @@ impl ComposeSession {
         let quoted = self.quote_for_editor(&quote);
         self.set_quote(&ui, None);
         let mut mark = None;
-        self.edit(|document| {
+        self.edit_outside_field(|document| {
             let text = document.text();
             let written = text.trim_end_matches('\n').len();
             let end = text.len();
@@ -3321,6 +3658,7 @@ impl ComposeSession {
             let inserted = format!("{quoted}\n\n");
             let caret = inserted.len();
             document.replace_unformatted(0..0, &inserted, caret);
+            self.own_text_at.set(caret);
         }
         self.apply_document(&host);
         if let Some(opened) = self.opened_draft.borrow_mut().as_mut() {
@@ -3360,7 +3698,7 @@ impl ComposeSession {
 
     /// Start the message with `text`, as a mail link's body.
     pub(super) fn load_text(&self, text: &str) {
-        self.edit(|document| document.load(text, 0, 0));
+        self.edit_outside_field(|document| document.load(text, 0, 0));
     }
 
     /// Apply an edit to the document and show the result.
@@ -3368,6 +3706,7 @@ impl ComposeSession {
         let Some(host) = self.host() else {
             return;
         };
+        host.ui().set_view_stays(false);
         {
             let mut document = self.document.borrow_mut();
             let selection = change(&mut document);
@@ -3380,6 +3719,156 @@ impl ComposeSession {
         }
         self.check_spelling_soon();
         self.refresh_photos();
+    }
+
+    /// Applies an edit that doesn't come from the text field, such as a picture that was picked.
+    /// It starts from the field's own selection, which the document may not have heard of, and
+    /// the field's cursor then goes where the document has it (#1473).
+    fn edit_outside_field(
+        &self,
+        change: impl FnOnce(&mut RichComposeDocument) -> ComposeSelection,
+    ) {
+        self.take_field_selection();
+        self.edit(change);
+        self.place_field_cursor();
+    }
+
+    /// The document takes the selection of the text field while that has the focus.
+    fn take_field_selection(&self) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        if self.changing_elsewhere.get() || self.field_behind.get() {
+            return;
+        }
+        let mut document = self.document.borrow_mut();
+        let Some(field) = text_field::field_with(host.window(), document.text()) else {
+            return;
+        };
+        let known = document.selection();
+        if field.selection != (known.start, known.end) {
+            document.update_selection(field.selection.0, field.selection.1);
+        }
+    }
+
+    /// The text field's cursor goes where the document has it: at once in the field with the
+    /// focus, whose place the next change starts from.
+    fn place_field_cursor(&self) {
+        let Some(host) = self.host().filter(|_| !self.changing_elsewhere.get()) else {
+            return;
+        };
+        let (field, selection) = {
+            let document = self.document.borrow();
+            (
+                text_field::field_with(host.window(), document.text()),
+                document.selection(),
+            )
+        };
+        if let Some(field) = field {
+            field.select(host.window(), (selection.start, selection.end));
+        }
+        self.field_behind.set(false);
+        let ui = host.ui();
+        ui.set_cursor_moves(ui.get_cursor_moves().wrapping_add(1));
+    }
+
+    /// Makes a change that comes once a server answered, to `range` of the text as it is now.
+    /// The cursor goes with it when all of `range` is still selected. Otherwise it stays where
+    /// the person has moved it meanwhile, or goes to the end of the change when it was in
+    /// `range`, and the view stays: the cursor can be out of it until the next key.
+    fn change_elsewhere(&self, range: std::ops::Range<usize>, change: impl FnOnce()) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        self.take_field_selection();
+        let ui = host.ui();
+        let caret_y = ui.get_editor_caret_y();
+        let (revision, selection) = {
+            let document = self.document.borrow();
+            (document.revision(), document.selection())
+        };
+        let (Ok(anchor), Ok(cursor)) = (
+            usize::try_from(selection.start),
+            usize::try_from(selection.end),
+        ) else {
+            return;
+        };
+        self.changing_elsewhere.set(true);
+        change();
+        self.changing_elsewhere.set(false);
+        if (anchor.min(cursor)..anchor.max(cursor)) == range {
+            self.place_field_cursor();
+            return;
+        }
+        {
+            let mut document = self.document.borrow_mut();
+            let place = |offset: usize| match document.follow(revision, offset..offset) {
+                crate::rich_compose::Followed::Kept(at)
+                | crate::rich_compose::Followed::Bordered(at) => i32::try_from(at.start).ok(),
+                crate::rich_compose::Followed::Lost => None,
+            };
+            if let (Some(anchor), Some(cursor)) = (place(anchor), place(cursor)) {
+                document.update_selection(anchor, cursor);
+            }
+            let selection = document.selection();
+            let view = host.view();
+            apply_rich_compose_state(&view.ui, &document, selection);
+            apply_compose_editor_surface(
+                &view,
+                &document,
+                selection,
+                &mut self.editor.borrow_mut(),
+            );
+        }
+        ui.set_view_stays_at(ui.get_editor_caret_y());
+        ui.set_view_shift(ui.get_editor_caret_y() - caret_y);
+        ui.set_view_stays(true);
+        // Only by the field's handler, which keeps the view: a field scrolls to its cursor when
+        // that is set.
+        let has_focus =
+            text_field::field_with(host.window(), self.document.borrow().text()).is_some();
+        self.field_behind.set(has_focus);
+        ui.set_cursor_moves(ui.get_cursor_moves().wrapping_add(1));
+    }
+
+    /// Makes `change` now, or once the word an input method is still at in the text is done:
+    /// a change of the text around it could end it or put it elsewhere.
+    fn after_unfinished_word(self: &Rc<Self>, change: impl FnOnce(&Rc<Self>) + 'static) {
+        if self.has_unfinished_word() {
+            self.waiting_changes.borrow_mut().push(Box::new(change));
+        } else {
+            change(self);
+        }
+    }
+
+    fn has_unfinished_word(&self) -> bool {
+        self.host().is_some_and(|host| {
+            text_field::field_with(host.window(), self.document.borrow().text())
+                .is_some_and(|field| field.unfinished)
+        })
+    }
+
+    /// Makes the changes that waited for a word to be finished.
+    fn make_waiting_changes(self: &Rc<Self>) {
+        self.making_waiting.set(true);
+        for change in self.waiting_changes.take() {
+            change(self);
+        }
+        self.making_waiting.set(false);
+    }
+
+    /// A translation or an improvement took the place of the text.
+    fn text_replaced(&self) {
+        if self.making_waiting.get() {
+            self.replaced_late.set(Some(Instant::now()));
+        }
+    }
+
+    /// Whether the text just became another one, which the person hasn't read.
+    fn has_unread_text(&self) -> bool {
+        self.replaced_late
+            .take()
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
     }
 
     /// Pastes the HTML on the clipboard over the selection, with the formatting the composer
@@ -3477,43 +3966,60 @@ impl ComposeSession {
             let Some(session) = weak.upgrade() else {
                 return;
             };
-            let Some(host) = session.host() else {
-                return;
-            };
-            let followed = session.document.borrow().follow(revision, range);
-            let (crate::rich_compose::Followed::Kept(range)
-            | crate::rich_compose::Followed::Bordered(range)) = followed
-            else {
-                host.ui().set_notice(
-                    UiMessage::plain(
-                        "The signature changed while its pictures were downloading, so nothing was added.",
-                    ),
-                    true,
-                );
-                return;
-            };
-            session.document.borrow_mut().update_selection(
-                i32::try_from(range.start).unwrap_or(i32::MAX),
-                i32::try_from(range.end).unwrap_or(i32::MAX),
-            );
-            apply(&session, &host, &embedded.html);
-            if embedded.missing > 0 {
-                host.ui().set_notice(
-                    UiMessage::detail(
-                        "Couldn't download {} pictures for the signature.",
-                        embedded.missing,
-                    ),
-                    true,
-                );
-            } else {
-                host.ui().set_notice(UiMessage::EMPTY, false);
-            }
+            session.after_unfinished_word(move |session| {
+                session.pictures_downloaded(revision, range, &embedded, apply);
+            });
         });
         if spawned.is_err() {
             abort.abort();
             return false;
         }
         true
+    }
+
+    /// Puts HTML whose pictures were downloaded over `range` of the text as it was at
+    /// `revision`, with `apply`.
+    #[cfg(feature = "remote-content")]
+    fn pictures_downloaded(
+        &self,
+        revision: u64,
+        range: std::ops::Range<usize>,
+        embedded: &crate::signature_pictures::Embedded,
+        apply: fn(&Self, &HostRef, &str),
+    ) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let followed = self.document.borrow().follow(revision, range);
+        let (crate::rich_compose::Followed::Kept(range)
+        | crate::rich_compose::Followed::Bordered(range)) = followed
+        else {
+            host.ui().set_notice(
+                    UiMessage::plain(
+                        "The signature changed while its pictures were downloading, so nothing was added.",
+                    ),
+                    true,
+                );
+            return;
+        };
+        self.change_elsewhere(range.clone(), || {
+            self.document.borrow_mut().update_selection(
+                i32::try_from(range.start).unwrap_or(i32::MAX),
+                i32::try_from(range.end).unwrap_or(i32::MAX),
+            );
+            apply(self, &host, &embedded.html);
+        });
+        if embedded.missing > 0 {
+            host.ui().set_notice(
+                UiMessage::detail(
+                    "Couldn't download {} pictures for the signature.",
+                    embedded.missing,
+                ),
+                true,
+            );
+        } else {
+            host.ui().set_notice(UiMessage::EMPTY, false);
+        }
     }
 
     /// The HTML of the selected layout block, to edit by hand: its pictures, which the session
@@ -3554,7 +4060,7 @@ impl ComposeSession {
     /// Puts the layout `html` lays out in place of the selected layout block.
     fn replace_layout(&self, host: &HostRef, html: &str) {
         let mut replaced = false;
-        self.edit(|document| match document.replace_selected_layout(html) {
+        self.edit_outside_field(|document| match document.replace_selected_layout(html) {
             Some(selection) => {
                 replaced = true;
                 selection
@@ -3718,6 +4224,8 @@ impl ComposeSession {
         ui.set_translate_failure("".into());
         ui.set_translate_detail("".into());
         crate::translation::remember_draft_target(&target);
+        self.google_translates
+            .set(crate::translation::with_google());
         let html = crate::rich_compose::without_copied_mark(&html).to_owned();
         let task = composers.runtime.spawn(async move {
             if plain {
@@ -3732,13 +4240,41 @@ impl ComposeSession {
         if slint::spawn_local(async move {
             let result = task.await;
             if let Some(session) = weak.upgrade() {
-                session.translated(id, revision, range, plain, result);
+                session.after_unfinished_word(move |session| {
+                    session.translated(id, revision, range, plain, result);
+                });
             }
         })
         .is_err()
         {
             self.end_translation();
         }
+    }
+
+    /// Remembers what Google wrote, all but the first `before` and the last `after` bytes.
+    fn keep_google_translation(&self, ui: &ComposerUi<'_>, before: usize, after: usize) {
+        let written = {
+            let document = self.document.borrow();
+            let text = document.text();
+            text.get(before..text.len().saturating_sub(after))
+                .map(|written| written.trim().to_owned())
+        };
+        let Some(written) = written.filter(|written| !written.is_empty()) else {
+            return;
+        };
+        let count = {
+            let mut translations = self.google_translations.borrow_mut();
+            translations.push(written);
+            translations.len()
+        };
+        ui.set_google_translations(i32::try_from(count).unwrap_or(i32::MAX));
+    }
+
+    fn google_translation_stands(&self, body: &str) -> bool {
+        self.google_translations
+            .borrow()
+            .iter()
+            .any(|written| body.contains(written.as_str()))
     }
 
     /// The Translate dialog closed. A result that is already on its way
@@ -3795,13 +4331,38 @@ impl ComposeSession {
         let (Ok(start), Ok(end)) = (i32::try_from(range.start), i32::try_from(range.end)) else {
             return;
         };
-        self.document.borrow_mut().update_selection(start, end);
-        if plain {
-            self.edit(|document| document.insert_text(&translation));
-        } else {
-            self.paste_html(&host, &crate::rich_compose::marked_as_copied(&translation));
+        let mut went_in = true;
+        let (before, after) = {
+            let document = self.document.borrow();
+            (range.start, document.text().len().saturating_sub(range.end))
+        };
+        self.change_elsewhere(range, || {
+            self.document.borrow_mut().update_selection(start, end);
+            if plain {
+                self.edit(|document| document.insert_text(&translation));
+            } else {
+                let html = crate::rich_compose::marked_as_copied(&translation);
+                went_in = self.paste_html(&host, &html);
+            }
+        });
+        if !went_in {
+            ui.set_translate_failure("service".into());
+            return;
         }
         ui.set_translate_open(false);
+        if self.google_translates.get() {
+            self.keep_google_translation(&ui, before, after);
+        }
+        self.text_replaced();
+        if self.making_waiting.get() {
+            ui.set_notice(
+                UiMessage::detail(
+                    "Translated into {}. Check it before you send it. Undo restores your text.",
+                    crate::translation::draft_target_name(),
+                ),
+                false,
+            );
+        }
     }
 
     /// Runs Proofread, -1, or the user's prompt `index` on the selection of `body`, or on the
@@ -3860,7 +4421,9 @@ impl ComposeSession {
         if slint::spawn_local(async move {
             let result = task.await;
             if let Some(session) = weak.upgrade() {
-                session.improved(revision, range, selected, result);
+                session.after_unfinished_word(move |session| {
+                    session.improved(revision, range, selected, result);
+                });
             }
         })
         .is_err()
@@ -3924,15 +4487,20 @@ impl ComposeSession {
             }
         };
         let mut changed = false;
-        self.edit(
-            |document| match document.revise(range, &revised, selected) {
-                Some(selection) => {
-                    changed = true;
-                    selection
-                }
-                None => document.selection(),
-            },
-        );
+        self.change_elsewhere(range.clone(), || {
+            self.edit(
+                |document| match document.revise(range, &revised, selected) {
+                    Some(selection) => {
+                        changed = true;
+                        selection
+                    }
+                    None => document.selection(),
+                },
+            );
+        });
+        if changed {
+            self.text_replaced();
+        }
         ui.set_notice(
             if changed {
                 UiMessage::plain(
@@ -3988,6 +4556,7 @@ impl ComposeSession {
         let Some(host) = self.host() else {
             return;
         };
+        self.field_behind.set(false);
         let mut document = self.document.borrow_mut();
         // Slint emits the new caret position before `edited`. The document
         // still has the old text at that point, so wait for the edit callback
@@ -3995,8 +4564,12 @@ impl ComposeSession {
         if body != document.text() {
             return;
         }
+        let known = document.selection();
         let selection = document.update_selection(anchor, cursor);
         let view = host.view();
+        if (selection.start, selection.end) != (known.start, known.end) {
+            view.ui.set_view_stays(false);
+        }
         apply_rich_compose_state(&view.ui, &document, selection);
         apply_compose_editor_surface(&view, &document, selection, &mut self.editor.borrow_mut());
         crate::input_method::shows_in_field(
@@ -4009,6 +4582,7 @@ impl ComposeSession {
         let Some(host) = self.host() else {
             return;
         };
+        host.ui().set_view_stays(false);
         let edit = {
             let mut document = self.document.borrow_mut();
             let Some(selection) = document.history(direction) else {
@@ -4088,6 +4662,7 @@ impl ComposeSession {
         let mut document = self.document.borrow_mut();
         let selection = document.update_selection(next.start, next.end);
         let view = host.view();
+        view.ui.set_view_stays(false);
         apply_rich_compose_state(&view.ui, &document, selection);
         apply_compose_editor_surface(&view, &document, selection, &mut self.editor.borrow_mut());
         true
@@ -4214,6 +4789,18 @@ impl ComposeSession {
         if !view.ui.get_open() || view.suspended {
             return;
         }
+        // The word may be done. Its text still goes into the message as this is called, so the
+        // changes that waited for it come right after.
+        if !self.waiting_changes.borrow().is_empty() && !self.has_unfinished_word() {
+            let session = self.this.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(session) = session.upgrade()
+                    && !session.has_unfinished_word()
+                {
+                    session.make_waiting_changes();
+                }
+            });
+        }
         let Ok(document) = self.document.try_borrow() else {
             return;
         };
@@ -4239,6 +4826,7 @@ impl ComposeSession {
         }
         let carries_files = !self.files.borrow().is_empty()
             || !self.links.borrow().is_empty()
+            || !self.sent_without.borrow().is_empty()
             || self.document.borrow().images().next().is_some();
         if self.attachment_confirmed.get() || carries_files {
             return None;
@@ -4253,41 +4841,65 @@ impl ComposeSession {
             .map(|keyword| ("attachment", keyword))
     }
 
+    /// Sends the message as `ui` shows it, now or at `send_at`.
+    fn send_shown(self: &Rc<Self>, ui: &ComposerUi<'_>, send_at: Option<i64>) {
+        self.save_or_send(
+            ui.get_account_id(),
+            &ui.get_to(),
+            &ui.get_cc(),
+            &ui.get_bcc(),
+            &ui.get_subject(),
+            &ui.get_body(),
+            true,
+            send_at,
+        );
+    }
+
     /// Sends on, attaches files, or goes back to the message, as the user
     /// answered what sending asked.
     fn answer_send_check(self: &Rc<Self>, answer: &str) {
         let Some(host) = self.host() else {
             return;
         };
-        let ui = host.ui();
+        let Some(question) = self.send_question.take() else {
+            return;
+        };
         match answer {
             "send" => {
-                if ui.get_send_check() == "subject" {
-                    self.subject_confirmed.set(true);
-                } else {
-                    self.attachment_confirmed.set(true);
+                match question.check {
+                    "files" => *self.sent_without.borrow_mut() = self.absent_files(),
+                    "subject" => self.subject_confirmed.set(true),
+                    _ => self.attachment_confirmed.set(true),
                 }
-                self.save(
-                    ui.get_account_id(),
-                    &ui.get_to(),
-                    &ui.get_cc(),
-                    &ui.get_bcc(),
-                    &ui.get_subject(),
-                    &ui.get_body(),
-                    true,
-                );
+                // The clock may have passed the time while the question was open.
+                let now = chrono::Local::now().timestamp_millis();
+                if question.send_at.is_some_and(|at| at <= now) {
+                    self.ask_time_saying(TimeFor::Send, "past");
+                } else {
+                    self.send_shown(&host.ui(), question.send_at);
+                }
             }
             "attach" => {
                 self.reset_send_checks();
                 self.pick_attachments();
             }
+            "retry" => {
+                self.reset_send_checks();
+                // It asks for them all.
+                self.network_came_back.set(false);
+                self.retry_originals();
+                self.retry_links();
+            }
             _ => self.reset_send_checks(),
         }
+        self.heed_network_back();
     }
 
     fn reset_send_checks(&self) {
         self.subject_confirmed.set(false);
         self.attachment_confirmed.set(false);
+        self.send_question.set(None);
+        self.sent_without.borrow_mut().clear();
     }
 
     fn pick_attachments(self: &Rc<Self>) {
@@ -4574,7 +5186,7 @@ impl ComposeSession {
 
     fn place_dropped_files(self: &Rc<Self>) {
         let files = std::mem::take(&mut *self.dropped.borrow_mut());
-        self.place_files(files);
+        self.after_unfinished_word(move |session| session.place_files(files));
     }
 
     /// Puts dropped pictures in the text at the caret, as pasting does, and attaches the
@@ -4646,47 +5258,52 @@ impl ComposeSession {
             if session.generation.get() != picked_in {
                 return;
             }
-            let Some(host) = session.host() else {
+            session.after_unfinished_word(move |session| session.place_images(imported));
+        });
+    }
+
+    /// Puts the pictures that were picked in the text at the caret, each after the one before.
+    fn place_images(&self, imported: Result<Vec<documents::ImportedDocument>, String>) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let ui = host.ui();
+        let documents = match imported {
+            Ok(documents) => documents,
+            Err(error) => {
+                tracing::warn!(%error, "compose image picker failed");
+                let notice = if error.starts_with(documents::TOO_MANY_FILES) {
+                    too_many_files_notice()
+                } else {
+                    UiMessage::detail("Could not add images: {}", error)
+                };
+                ui.set_notice(notice, true);
                 return;
-            };
-            let ui = host.ui();
-            let documents = match imported {
-                Ok(documents) => documents,
-                Err(error) => {
-                    tracing::warn!(%error, "compose image picker failed");
-                    let notice = if error.starts_with(documents::TOO_MANY_FILES) {
-                        too_many_files_notice()
-                    } else {
-                        UiMessage::detail("Could not add images: {}", error)
-                    };
-                    ui.set_notice(notice, true);
-                    return;
-                }
-            };
-            for document in documents {
-                let name = document.name().unwrap_or_default();
-                let image = read_image_file(document.path(), session.remaining_image_budget())
-                    .map(|bytes| crate::rich_compose::InlineImage::from_file_bytes(bytes, ""));
-                match image {
-                    Some(Some(image)) => {
-                        if !session.insert_image(image) {
-                            break;
-                        }
-                    }
-                    Some(None) => ui.set_notice(
-                        UiMessage::detail("{} isn't a PNG, JPEG, GIF or WebP image.", name),
-                        true,
-                    ),
-                    None => {
-                        ui.set_notice(
-                            UiMessage::plain("Images and attachments can take up to 25 MB in all."),
-                            true,
-                        );
+            }
+        };
+        for document in documents {
+            let name = document.name().unwrap_or_default();
+            let image = read_image_file(document.path(), self.remaining_image_budget())
+                .map(|bytes| crate::rich_compose::InlineImage::from_file_bytes(bytes, ""));
+            match image {
+                Some(Some(image)) => {
+                    if !self.insert_image(image) {
                         break;
                     }
                 }
+                Some(None) => ui.set_notice(
+                    UiMessage::detail("{} isn't a PNG, JPEG, GIF or WebP image.", name),
+                    true,
+                ),
+                None => {
+                    ui.set_notice(
+                        UiMessage::plain("Images and attachments can take up to 25 MB in all."),
+                        true,
+                    );
+                    break;
+                }
             }
-        });
+        }
     }
 
     /// How many more bytes of pictures and attachments the message can carry.
@@ -4714,7 +5331,7 @@ impl ComposeSession {
             );
             return false;
         }
-        self.edit(|document| document.insert_image(image));
+        self.edit_outside_field(|document| document.insert_image(image));
         true
     }
 
@@ -4794,11 +5411,22 @@ impl ComposeSession {
         if document.text() != body {
             document.synchronize(body, body.len() as i32, body.len() as i32);
         }
+        let quote = self.quote.borrow();
+        let foreign = self.foreign_draft.borrow();
         written_parts(
             &document,
             &Around {
                 html: None,
-                quote: self.quote.borrow().as_ref(),
+                kept: foreign
+                    .as_ref()
+                    // Photos that go out shrunk aren't in it.
+                    .filter(|_| {
+                        document
+                            .images()
+                            .all(|image| self.photos.shrunk(image).is_none())
+                    })
+                    .and_then(|foreign| foreign.html_if_unchanged(&document, quote.as_ref())),
+                quote: quote.as_ref(),
                 links: links.as_ref(),
                 signature: self.signature.borrow().as_deref(),
                 rich: !self.plain_text.get(),
@@ -4843,8 +5471,25 @@ impl ComposeSession {
         body: &str,
         send: bool,
     ) {
-        // Set by Schedule send just before, for this save alone.
-        let send_at = self.send_at.take().filter(|_| send);
+        self.save_or_send(account_id, to, cc, bcc, subject, body, send, None);
+    }
+
+    /// Saves the message, or with `send` sends it: now, or at `send_at`.
+    #[allow(clippy::too_many_arguments)]
+    fn save_or_send(
+        self: &Rc<Self>,
+        account_id: i32,
+        to: &str,
+        cc: &str,
+        bcc: &str,
+        subject: &str,
+        body: &str,
+        send: bool,
+        send_at: Option<i64>,
+    ) {
+        // A picture that waited for a word goes along.
+        let waited = !self.waiting_changes.borrow().is_empty();
+        self.make_waiting_changes();
         let (Some(composers), Some(host)) = (self.composers(), self.host()) else {
             return;
         };
@@ -4856,6 +5501,13 @@ impl ComposeSession {
         if self.send_action.get().is_some() || ui.get_sending() {
             return;
         }
+        // A translation or an improvement that waited shows first. Its notice says what
+        // happened, and the message goes once it is sent again.
+        if send && self.has_unread_text() {
+            return;
+        }
+        let with_waited = waited.then(|| ui.get_body());
+        let body = with_waited.as_deref().unwrap_or(body);
         if send && !preferences.get_composer_preferences_ready() {
             return;
         }
@@ -4863,23 +5515,21 @@ impl ComposeSession {
         if send && (self.photos.on() && self.photos.busy() || self.attaching.get() > 0) {
             return;
         }
-        // A file that couldn't go up by link holds the message back until it's removed.
-        if send && let Some(name) = self.failed_link() {
-            ui.set_notice(
-                UiMessage::detail("Remove {} to send the message.", name),
-                true,
-            );
-            return;
-        }
-        // So does a file of the forwarded message that couldn't be fetched, which is tried
-        // again meanwhile.
-        if send && let Some((name, _)) = self.failed_originals().into_iter().next() {
-            ui.set_notice(
-                UiMessage::detail("Remove {} to send the message.", name),
-                true,
-            );
-            self.retry_originals();
-            return;
+        // Files that couldn't go up by link, or be fetched from the forwarded message, stay
+        // behind only once the user says so.
+        if send {
+            let absent = self.absent_files();
+            if !absent.is_empty() && *self.sent_without.borrow() != absent {
+                let retry = self.missing_summary().retry || self.can_retry_links();
+                ui.set_send_check("files".into());
+                ui.set_send_check_files(send_check_files(&absent, retry));
+                ui.set_send_check_open(true);
+                self.send_question.set(Some(SendQuestion {
+                    check: "files",
+                    send_at,
+                }));
+                return;
+            }
         }
         // A message from a template says which placeholders it still has, and goes as it is
         // when sent again.
@@ -4912,6 +5562,8 @@ impl ComposeSession {
             ui.set_send_check(check.into());
             ui.set_send_check_keyword(keyword.into());
             ui.set_send_check_open(true);
+            self.send_question
+                .set(Some(SendQuestion { check, send_at }));
             return;
         }
         let Some(core) = composers.core() else {
@@ -4922,6 +5574,30 @@ impl ComposeSession {
         };
         // What is being written of it goes first, so that the save takes it over.
         self.settle_kept();
+        // A draft of another app in which nothing changed stays as it is on its server.
+        // Outside Drafts it is saved, which moves it there.
+        let servers = self.servers_draft.get();
+        let foreign = servers || self.foreign_draft.borrow().is_some();
+        let as_opened = foreign && self.is_as_opened(&host) == Some(true);
+        let draft_id = self.intent.borrow().draft_id;
+        let in_drafts = |draft_id: &i64| {
+            composers
+                .runtime
+                .block_on(core.file_core().is_in_drafts(*draft_id))
+                .inspect_err(|error| tracing::warn!(%error, "whether a draft is in Drafts"))
+                .unwrap_or_default()
+        };
+        if let Some(draft_id) = draft_id.filter(|_| as_opened && !send).filter(in_drafts) {
+            self.dispose();
+            app.set_sync_status(UiMessage::detail("Draft saved locally (#{}).", draft_id));
+            mailto_links::open_pending_soon(&app);
+            return;
+        }
+        let as_opened = as_opened && servers;
+        if send && !as_opened {
+            // What is saved from now on is a text of its own.
+            self.servers_draft.set(false);
+        }
         let kept = self.kept_key();
         let kept = kept.as_deref();
         let attachments = self.draft_attachments();
@@ -4960,7 +5636,7 @@ impl ComposeSession {
         if let Some(send_at) = send_at {
             match composers
                 .runtime
-                .block_on(core.schedule_new_message(message, send_at, remind_at, kept))
+                .block_on(core.schedule_new_message(message, send_at, remind_at, kept, as_opened))
             {
                 Ok(_) => {
                     self.kept_as_draft();
@@ -4978,7 +5654,9 @@ impl ComposeSession {
                     if let Some(draft_id) = draft_id {
                         self.not_queued(&core, draft_id, before);
                     }
-                    let message = UiMessage::detail("Could not schedule the message: {}", error);
+                    let message = error.not_queued(|error| {
+                        UiMessage::detail("Could not schedule the message: {}", error)
+                    });
                     ui.set_notice(message.clone(), true);
                     app.set_sync_status(message);
                 }
@@ -4988,7 +5666,7 @@ impl ComposeSession {
         if send {
             let queued = composers
                 .runtime
-                .block_on(core.send_new_message(message, remind_at, kept))
+                .block_on(core.send_new_message(message, remind_at, kept, as_opened))
                 .and_then(|queued| {
                     let held = crate::undo::holds(&queued);
                     // Without an undo delay the message leaves now, and the
@@ -4998,7 +5676,7 @@ impl ComposeSession {
                             .runtime
                             .block_on(core.send_now(queued.action_id))
                             .map_err(|error| NotQueued {
-                                error,
+                                error: NotSent::Failed(error),
                                 draft_id: Some(queued.draft_id),
                             })?;
                     }
@@ -5043,7 +5721,8 @@ impl ComposeSession {
                     if let Some(draft_id) = draft_id {
                         self.not_queued(&core, draft_id, before);
                     }
-                    let message = UiMessage::detail("Compose failed: {}", error);
+                    let message =
+                        error.not_queued(|error| UiMessage::detail("Compose failed: {}", error));
                     ui.set_notice(message.clone(), true);
                     app.set_sync_status(message);
                 }
@@ -5109,54 +5788,13 @@ impl ComposeSession {
             return false;
         };
         let ui = host.ui();
-        let name = name.trim();
-        let subject = subject.trim();
-        if name.is_empty() {
-            ui.set_notice(UiMessage::plain("Enter a template name."), true);
-            return false;
-        }
-        if subject.is_empty() && body.trim().is_empty() {
-            ui.set_notice(
-                UiMessage::plain("Add a subject or message to the template."),
-                true,
-            );
-            return false;
-        }
-        let Some(core) = composers.core() else {
-            ui.set_notice(
-                UiMessage::plain("Connect an account before managing email templates."),
-                true,
-            );
-            return false;
-        };
-        let shortcut = shortcut.trim().trim_start_matches('/').trim();
-        let result = composers.runtime.block_on(core.save_email_template(
-            (id >= 0).then_some(i64::from(id)),
-            name.to_owned(),
-            (!shortcut.is_empty()).then(|| shortcut.to_owned()),
-            (!subject.is_empty()).then(|| subject.to_owned()),
-            body.to_owned(),
-        ));
-        match result {
-            Ok(saved) => {
-                {
-                    let mut templates = composers.templates.borrow_mut();
-                    if let Some(existing) = templates.iter_mut().find(|item| item.id == saved.id) {
-                        *existing = saved;
-                    } else {
-                        templates.push(saved);
-                    }
-                }
-                composers.sort_templates();
-                composers.apply_templates();
+        match composers.save_template(id, name, shortcut, subject, body) {
+            Ok(()) => {
                 ui.set_notice(UiMessage::plain("Email template saved."), false);
                 true
             }
-            Err(error) => {
-                ui.set_notice(
-                    UiMessage::detail("Could not save email template: {}", error),
-                    true,
-                );
+            Err(reason) => {
+                ui.set_notice(reason, true);
                 false
             }
         }
@@ -5234,7 +5872,7 @@ impl ComposeSession {
                 left.push(placeholder);
             }
         }
-        self.edit(|document| document.insert_text(&body));
+        self.edit_outside_field(|document| document.insert_text(&body));
         self.templated.set(true);
         let inserted = if left.is_empty() {
             UiMessage::plain("Email template inserted.")
@@ -5361,6 +5999,7 @@ impl ComposeSession {
         preferences.set_composer_sender_email("".into());
         preferences.set_composer_sender_picker_open(false);
         preferences.set_composer_security("".into());
+        self.preferences_loading.set(false);
         preferences.set_composer_preferences_ready(false);
     }
 
@@ -5387,6 +6026,7 @@ impl ComposeSession {
             return;
         };
         let preferences = host.preferences();
+        self.preferences_loading.set(false);
         preferences.set_composer_preferences_ready(false);
         preferences.set_composer_signature_names(ModelRc::default());
         preferences.set_composer_sender_identities(ModelRc::default());
@@ -5404,6 +6044,7 @@ impl ComposeSession {
         self.preferences_generation
             .set(self.preferences_generation.get().wrapping_add(1));
         let expected = self.preferences_generation.get();
+        self.preferences_loading.set(true);
         let task = composers.runtime.spawn(async move {
             account_mail_preferences::cached_preferences(&core, i64::from(account_id)).await
         });
@@ -5417,10 +6058,16 @@ impl ComposeSession {
             if session.preferences_generation.get() != expected {
                 return;
             }
+            session.preferences_loading.set(false);
             session.apply_preferences(account_id, result);
+            session.take_reply_step();
+            if session.is_under_message() {
+                crate::quick_reply::replies_changed();
+            }
         })
         .is_err()
         {
+            self.preferences_loading.set(false);
             abort.abort();
         }
     }
@@ -5818,7 +6465,7 @@ impl ComposeSession {
         // they quote this message.
         let separator = self.signature_separator.get() && !self.original_follows(&body[place..]);
         let mut inserted = None;
-        self.edit(|document| {
+        self.edit_outside_field(|document| {
             let (selection, block) = document.replace_signature(
                 old.as_deref(),
                 at,
@@ -5855,6 +6502,8 @@ struct SignatureTarget {
 struct Around<'a> {
     /// Writes the HTML in place of the document, whose text it has.
     html: Option<&'a RichComposeDocument>,
+    /// The HTML of a draft another app wrote, in which nothing changed. It goes out as it is.
+    kept: Option<&'a str>,
     quote: Option<&'a ComposeQuote>,
     /// The block of files sent by link, in HTML and in plain text.
     links: Option<&'a (String, String)>,
@@ -5913,6 +6562,10 @@ fn written_parts(
             (text, Some(html))
         }
         None => (body, body_html),
+    };
+    let body_html = match around.kept.filter(|_| around.links.is_none()) {
+        Some(kept) => Some(kept.to_owned()),
+        None => body_html,
     };
     // A plain-text message goes out, and saves, without HTML.
     let body_html = body_html.filter(|_| around.rich);
@@ -6026,12 +6679,21 @@ mod tests {
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{Platform, WindowAdapter, WindowEvent};
 
+    thread_local! {
+        /// What a paste finds on the clipboard.
+        pub(super) static CLIPBOARD: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
     /// A native window for every component, as the desktop backend gives.
     #[derive(Default)]
     struct Windows(Option<std::sync::mpsc::Sender<Event>>);
     impl Platform for Windows {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+
+        fn clipboard_text(&self, _: slint::platform::Clipboard) -> Option<String> {
+            CLIPBOARD.with_borrow(Clone::clone)
         }
 
         fn cursor_flash_cycle(&self) -> Duration {
@@ -6043,7 +6705,7 @@ mod tests {
         }
     }
 
-    type Event = Box<dyn FnOnce() + Send>;
+    pub(super) type Event = Box<dyn FnOnce() + Send>;
     struct Events(std::sync::mpsc::Sender<Event>);
     impl slint::platform::EventLoopProxy for Events {
         fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
@@ -6076,6 +6738,14 @@ mod tests {
     pub(super) fn setup_on(runtime: tokio::runtime::Runtime) -> Setup {
         let documents = documents::default_provider();
         setup_with(Windows::default(), documents, runtime)
+    }
+
+    /// [`setup`] with an event loop, which nobody runs: what is asked for stays on its way.
+    pub(super) fn setup_that_waits() -> (Setup, std::sync::mpsc::Receiver<Event>) {
+        let (events, received) = std::sync::mpsc::channel();
+        let documents = documents::default_provider();
+        let setup = setup_with(Windows(Some(events)), documents, current_thread());
+        (setup, received)
     }
 
     fn setup_with(
@@ -6311,6 +6981,51 @@ mod tests {
         let (task, _) = translate();
         session.dispose();
         ends(task);
+    }
+
+    /// Google's badge stands under the text for as long as what Google wrote is in it as it came:
+    /// through words before it, undo and redo and a window of its own, and not in the next message.
+    #[test]
+    fn google_s_badge_stays_while_its_translation_does() {
+        let setup = setup();
+        setup.app.invoke_open_compose("ana@example.test".into());
+        let session = setup.composers.in_app().unwrap();
+        let shown = || {
+            let host = session.host().unwrap();
+            let ui = host.ui();
+            ui.get_google_translations() > 0 && ui.invoke_google_translation_stands(ui.get_body())
+        };
+        let translate = |range, by_google, text: &str| {
+            let task: tokio::task::JoinHandle<Result<String, flectar_mail_core::error::CoreError>> =
+                setup._runtime.spawn(std::future::pending());
+            session.translation.replace(Some(task.abort_handle()));
+            session.google_translates.set(by_google);
+            let revision = session.document.borrow().revision();
+            session.translated(task.id(), revision, range, true, Ok(Ok(text.into())));
+        };
+        session.edit(|document| document.load("Hallo Ana", 0, 0));
+
+        translate(0..9, false, "Hello Ana");
+        assert!(!shown());
+        session.edit(|document| document.load("Liebe Ana\nBis bald", 0, 0));
+        translate(10..18, true, "See you soon");
+        assert_eq!(session.document.borrow().text(), "Liebe Ana\nSee you soon");
+        assert!(shown());
+
+        session.edit(|document| document.replace_word(0..5, "Dear"));
+        assert!(shown());
+        session.edit(|document| document.replace_word(17..21, "later"));
+        assert_eq!(session.document.borrow().text(), "Dear Ana\nSee you later");
+        assert!(!shown());
+        session.edit(|document| document.history("undo").unwrap());
+        assert!(shown());
+
+        setup.app.global::<ComposerUi>().invoke_pop_out();
+        assert!(matches!(session.host().unwrap(), HostRef::Window(_)));
+        assert!(shown());
+
+        session.clear_fields(&session.host().unwrap());
+        assert!(!shown());
     }
 
     #[test]
@@ -6647,7 +7362,7 @@ mod tests {
         assert!(!window.global::<MotionSettings>().get_reduced());
     }
 
-    fn plain_draft(id: i64, body_text: &str, body_html: Option<&str>) -> SaveDraftArgs {
+    pub(super) fn plain_draft(id: i64, body_text: &str, body_html: Option<&str>) -> SaveDraftArgs {
         SaveDraftArgs {
             draft_id: Some(id),
             account_id: 1,
@@ -6671,7 +7386,7 @@ mod tests {
     }
 
     /// What `session` saves or sends, by way of the arguments the core gets.
-    fn saved(session: &ComposeSession, send: bool) -> SaveDraftArgs {
+    pub(super) fn saved(session: &ComposeSession, send: bool) -> SaveDraftArgs {
         let body = session.host().unwrap().ui().get_body();
         let (body, body_html) = session.saved_parts(&body, send);
         let message = ComposeMessage {
@@ -6785,7 +7500,8 @@ mod tests {
         }
         // Up to 0.1.0-beta.1 it was saved with HTML made from the text as Markdown. That HTML
         // reads differently, so the text opens, and what goes out is made from it.
-        let made_up = "<html><body style=\"margin:0\"><p>Dear Ben,\nline two</p>\n\
+        let made_up = "<html><body style=\"margin:0;padding:0;font-family:Arial,sans-serif;\
+                       font-size:14px;line-height:1.55;color:#202124\"><p>Dear Ben,\nline two</p>\n\
                        <h1>not a heading</h1>\n<p>Vec x\n<em>stars</em>\nRegards,\nAnna</p>\
                        </body></html>";
         composers.show_draft(&app, plain_draft(9, PLAIN_LINES, Some(made_up)));
@@ -6794,10 +7510,17 @@ mod tests {
         let html = saved(&session, true).body_html.unwrap();
         assert!(html.contains("<div># not a heading</div>"), "{html}");
         assert!(html.contains("<div>Vec&lt;String&gt; x</div>"), "{html}");
+        // Another app's own HTML opens as it is, whatever its body starts with.
+        let theirs = "<html><body style=\"margin:0\"><p>Dear <b>Ben</b></p></body></html>";
+        composers.show_draft(&app, plain_draft(10, "Dear Ben", Some(theirs)));
+        let session = composers.holding_draft(10).unwrap();
+        assert!(!session.plain_text.get());
+        let html = session.document.borrow().body_html().unwrap();
+        assert!(html.contains("<strong>Ben</strong>"), "{html}");
     }
 
     /// The item of `window` that `wanted` picks.
-    fn find_item(
+    pub(super) fn find_item(
         window: &slint::Window,
         wanted: impl Fn(&i_slint_core::item_tree::ItemRc) -> bool,
     ) -> Option<i_slint_core::item_tree::ItemRc> {
@@ -6812,7 +7535,7 @@ mod tests {
         })
     }
 
-    fn press_key(window: &slint::Window, key: impl Into<slint::SharedString>) {
+    pub(super) fn press_key(window: &slint::Window, key: impl Into<slint::SharedString>) {
         let text = key.into();
         window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
         window.dispatch_event(WindowEvent::KeyReleased { text });
@@ -6820,14 +7543,16 @@ mod tests {
     }
 
     /// Clicks the toolbar button called `label`.
-    fn click_button(window: &slint::Window, label: &str) {
+    pub(super) fn click_button(window: &slint::Window, label: &str) {
         use i_slint_core::accessibility::AccessibleStringProperty;
         let button = find_item(window, |item| {
             item.is_visible()
                 && item
                     .accessible_string_property(AccessibleStringProperty::Label)
-                    .as_deref()
-                    == Some(label)
+                    .is_some_and(|name| {
+                        // Some name their shortcut too.
+                        name.split(" · ").next() == Some(label)
+                    })
         })
         .unwrap_or_else(|| panic!("no {label} button"));
         let rect = button.geometry();
@@ -6943,7 +7668,7 @@ mod tests {
             ..InternalKeyEvent::default()
         }));
         assert_eq!(ui.get_body(), "안");
-        save_open_messages();
+        save_open_messages(crate::mail::COMPOSE_IMAGES_WAIT);
         assert_eq!(ui.get_body(), "안녕");
         assert_eq!(session.document.borrow().text(), "안녕");
     }
@@ -7483,6 +8208,43 @@ mod tests {
         settle(app.window());
         settle(app.window());
         assert_eq!(ui.get_subject(), "Second");
+
+        // One made from a message is over the whole window, not this message.
+        composers.in_app().unwrap().close();
+        composers.open(&app).unwrap();
+        settle(app.window());
+        template.invoke_start(-1, "".into(), "".into(), "".into(), "".into());
+        template.set_from_message(true);
+        settle(app.window());
+        // Its editor keeps the keyboard while the message opens beneath it.
+        let focused = || {
+            let window = i_slint_core::window::WindowInner::from_pub(app.window());
+            let item = window.focus_item.borrow().upgrade();
+            item.expect("something has the focus")
+        };
+        let field = focused();
+        share(&app, "Third", &[]);
+        assert_eq!(ui.get_subject(), "Third");
+        assert!(template.get_from_message() && template.get_editing());
+        assert!(focused() == field, "an open composer takes the keyboard");
+        composers.in_app().unwrap().close();
+        settle(app.window());
+        let shared = mailto_links::Shared {
+            link: Some("mailto:ana@example.test?subject=Fourth".into()),
+            ..Default::default()
+        };
+        mailto_links::open_from_share(&app, shared);
+        settle(app.window());
+        assert_eq!(ui.get_subject(), "Fourth");
+        assert!(focused() == field, "a new composer takes the keyboard");
+        template.set_editing(false);
+        template.set_from_message(false);
+        settle(app.window());
+        let text = labelled(app.window(), "Write your message…");
+        assert!(
+            text.is_some_and(|text| focused() == text),
+            "the message's text has it once the editor closes"
+        );
     }
 
     #[test]
@@ -7716,7 +8478,11 @@ mod tests {
         // A new message opens in the main window, which offers to pop it out.
         app.invoke_open_compose("first@example.com".into());
         assert!(main.get_open());
-        assert_eq!(main.get_openings(), 1, "a message that opens is counted once");
+        assert_eq!(
+            main.get_openings(),
+            1,
+            "a message that opens is counted once"
+        );
         assert!(main.get_can_pop_out());
         assert_eq!(open_windows(), 0);
         main.set_subject("Plans".into());
@@ -7878,7 +8644,7 @@ mod tests {
         );
         assert!(popped.ui().get_notice_is_error());
         assert!(popped.ui().get_open(), "the message stays to choose again");
-        assert!(first.send_at.get().is_none());
+        assert!(first.send_question.get().is_none());
     }
 
     #[test]
@@ -8709,7 +9475,10 @@ mod tests {
         assert!(session.should_save_on_quit(&ui, &ui.get_body()));
     }
 
-    fn labelled(window: &slint::Window, label: &str) -> Option<i_slint_core::item_tree::ItemRc> {
+    pub(super) fn labelled(
+        window: &slint::Window,
+        label: &str,
+    ) -> Option<i_slint_core::item_tree::ItemRc> {
         use i_slint_core::{
             accessibility::AccessibleStringProperty, item_tree::ItemRc, window::WindowInner,
         };
@@ -8732,7 +9501,7 @@ mod tests {
             })
     }
 
-    fn settle(window: &slint::Window) {
+    pub(super) fn settle(window: &slint::Window) {
         for _ in 0..4 {
             slint::platform::update_timers_and_animations();
             window.take_snapshot().unwrap();
@@ -8740,7 +9509,7 @@ mod tests {
     }
 
     /// Presses what has this label, as a screen reader does.
-    fn press(window: &slint::Window, label: &str) {
+    pub(super) fn press(window: &slint::Window, label: &str) {
         labelled(window, label)
             .unwrap_or_else(|| panic!("nothing says {label}"))
             .accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
@@ -8748,7 +9517,7 @@ mod tests {
     }
 
     /// The main window on screen, as the app shows it.
-    fn on_screen(app: &AppWindow) {
+    pub(super) fn on_screen(app: &AppWindow) {
         crate::window_controller::follow_answers(&app.global::<UnsavedChanges>(), app.as_weak());
         app.global::<crate::MotionSettings>().set_enabled(false);
         app.set_startup_ready(true);
@@ -8811,6 +9580,47 @@ mod tests {
             app.window(),
             "Discard changes to this template?",
             || template.get_editing(),
+        );
+    }
+
+    /// Where a template is made from a message (#1668) there is no composer:
+    /// its editor lies over the main window, tells what the template leaves
+    /// behind, and asks before its changes go.
+    #[test]
+    fn the_app_asks_about_a_template_made_from_a_message_before_it_ends() {
+        let Setup {
+            app,
+            _runtime,
+            _dir,
+            ..
+        } = setup();
+        on_screen(&app);
+        app.global::<MessageTemplate>().set_leaves_out(true);
+        let template = app.global::<TemplateForm>();
+        let open = || {
+            template.invoke_start(
+                -1,
+                "Prices".into(),
+                "".into(),
+                "Prices".into(),
+                "The door is 100.".into(),
+            );
+            template.set_from_message(true);
+            settle(app.window());
+        };
+        open();
+        let left_out = "A template keeps only text. The message's formatting, pictures and files aren't included.";
+        assert!(labelled(app.window(), left_out).is_some());
+        press(app.window(), "Cancel");
+        assert!(!template.get_from_message() && !template.get_editing());
+
+        open();
+        template.set_body("The door is {{price}}.".into());
+        ends_once_changes_may_go(
+            &app,
+            app.window(),
+            "Discard changes to this template?",
+            || template.get_from_message(),
         );
     }
 

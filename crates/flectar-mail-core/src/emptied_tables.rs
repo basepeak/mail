@@ -21,6 +21,7 @@ pub(crate) const MAIL: &[&str] = &[
     "html_bodies_to_read_again",
     "labels",
     "link_services",
+    "list_columns",
     "mail_rules",
     "messages_to_index_again",
     "oldest_first_lists",
@@ -39,6 +40,7 @@ pub(crate) const CALENDAR: &[&str] = &[
     "calendar_events",
     "message_calendars",
     "jmap_calendar_offers",
+    "calendars_out_of_view",
     "calendars",
     "calendar_connections",
 ];

@@ -391,7 +391,11 @@ impl Menus {
                 self.edit(app, front?, name)
             }
             "find" => {
-                let reader = front?.reader()?;
+                let front = front?;
+                if let Some(composer) = front.composer() {
+                    return when(true, move || ask(&composer.global(), "find-in-text", ""));
+                }
+                let reader = front.reader()?;
                 when(true, move || ask(&reader.global(), "find", ""))
             }
             "search" => {
@@ -516,6 +520,13 @@ impl Menus {
                         app.invoke_bulk_message_action("forward_attachment".into());
                     },
                 )
+            }
+            "edit-draft" => {
+                let reader = front?.reader()?;
+                let can = reader.ui().get_selected_is_draft() || reader.ui().get_draft_beside();
+                when(can, move || {
+                    reader.compose_message_action("edit_draft".into())
+                })
             }
             "reply" | "reply-all" | "forward" | "forward-attachment" | "edit-as-new" => {
                 let reader = front?.reader()?;

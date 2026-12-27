@@ -52,6 +52,13 @@ struct Scan {
     /// a time, and a URL or a block can span lines.
     style: String,
     emit_export: bool,
+    /// For a printed message, the pictures its reader shows, by their addresses.
+    pictures: Option<Pictures>,
+    /// The attributes of a printed message's `<html>` and `<body>`.
+    printed_html: Option<String>,
+    printed_body: Option<String>,
+    /// Those of its `<body>` that color the whole page.
+    printed_colors: String,
     collect_text: bool,
     truncated: bool,
 }
@@ -63,6 +70,9 @@ impl Scan {
         let style = std::mem::take(&mut self.style);
         self.remote |= css_remote(&style);
         self.excessive |= excessive_css(&style);
+        if self.pictures.is_some() {
+            self.export.push_str(&printed_sheet(&style));
+        }
     }
     fn append_text(&mut self, text: &str) {
         if !self.collect_text {
@@ -97,6 +107,73 @@ fn void_element(name: &str) -> bool {
     )
 }
 
+/// A picture that a reader shows from the web, to print with its message.
+pub(crate) struct Picture {
+    /// The picture itself, as a `data:` address.
+    pub(crate) data: String,
+    /// How wide it is when the message doesn't say. The reader may keep it smaller.
+    pub(crate) width: u32,
+}
+/// By the addresses that the message has for them.
+pub(crate) type Pictures = std::collections::HashMap<String, Picture>;
+
+/// An `<img>` as a printed message has it: with the picture its reader shows, at once, and
+/// without the other sizes a browser would choose from.
+fn export_picture(output: &mut String, attributes: &[html5ever::Attribute], pictures: &Pictures) {
+    let attribute = |name: &str| {
+        attributes
+            .iter()
+            .find(|attribute| attribute.name.local.as_str() == name)
+    };
+    let shown = attribute("src").and_then(|source| pictures.get(source.value.as_ref()));
+    output.push_str("<img");
+    for attribute in attributes {
+        let name = attribute.name.local.as_str();
+        if name.starts_with("on") || matches!(name, "srcset" | "sizes" | "loading") {
+            continue;
+        }
+        let value = match shown {
+            Some(picture) if name == "src" => &picture.data,
+            _ => attribute.value.as_ref(),
+        };
+        output.push(' ');
+        output.push_str(name);
+        output.push_str("=\"");
+        append_escaped(output, value);
+        output.push('"');
+    }
+    if let Some(picture) = shown
+        && attribute("width").is_none()
+        && attribute("height").is_none()
+    {
+        output.push_str(&format!(" width=\"{}\"", picture.width));
+    }
+    output.push('>');
+}
+
+/// The attributes that `kept` names, but none that runs a script.
+fn export_attributes(
+    output: &mut String,
+    attributes: &[html5ever::Attribute],
+    kept: impl Fn(&str) -> bool,
+) {
+    for attribute in attributes {
+        let name = attribute.name.local.as_str();
+        if !name.starts_with("on") && name != "srcdoc" && kept(name) {
+            output.push(' ');
+            output.push_str(name);
+            output.push_str("=\"");
+            append_escaped(output, &attribute.value);
+            output.push('"');
+        }
+    }
+}
+
+/// The elements that a page has once. A printed page has its own.
+fn page_element(name: &str) -> bool {
+    matches!(name, "html" | "head" | "body")
+}
+
 struct Sink(RefCell<Scan>);
 impl TokenSink for Sink {
     type Handle = ();
@@ -113,7 +190,9 @@ impl TokenSink for Sink {
                         s.end_style();
                         s.raw = None;
                     }
+                    let page = s.pictures.is_some() && page_element(name.as_str());
                     if s.emit_export
+                        && !page
                         && !matches!(name.as_str(), "meta" | "base" | "link" | "script")
                     {
                         s.export.push_str("</");
@@ -155,21 +234,35 @@ impl TokenSink for Sink {
                             s.remote = true;
                         }
                     }
-                    if s.emit_export
+                    let s = &mut *s;
+                    if let Some(pictures) = &s.pictures
+                        && matches!(name.as_str(), "img" | "source")
+                    {
+                        // A `<source>` only offers the picture beside it in other sizes.
+                        if name.as_str() == "img" {
+                            export_picture(&mut s.export, &tag.attrs, pictures);
+                        }
+                    } else if s.pictures.is_some() && page_element(name.as_str()) {
+                        let mut attributes = String::new();
+                        export_attributes(&mut attributes, &tag.attrs, |_| true);
+                        match name.as_str() {
+                            "html" => {
+                                s.printed_html.get_or_insert(attributes);
+                            }
+                            "body" if s.printed_body.is_none() => {
+                                s.printed_body = Some(attributes);
+                                export_attributes(&mut s.printed_colors, &tag.attrs, |name| {
+                                    matches!(name, "bgcolor" | "text" | "background")
+                                });
+                            }
+                            _ => {}
+                        }
+                    } else if s.emit_export
                         && !matches!(name.as_str(), "meta" | "base" | "link" | "script")
                     {
                         s.export.push('<');
                         s.export.push_str(&name);
-                        for attr in &tag.attrs {
-                            let n = attr.name.local.as_str();
-                            if !n.starts_with("on") && n != "srcdoc" {
-                                s.export.push(' ');
-                                s.export.push_str(n);
-                                s.export.push_str("=\"");
-                                append_escaped(&mut s.export, &attr.value);
-                                s.export.push('"');
-                            }
-                        }
+                        export_attributes(&mut s.export, &tag.attrs, |_| true);
                         s.export.push('>');
                     }
                     if name.as_str() == "br" {
@@ -193,7 +286,8 @@ impl TokenSink for Sink {
             Token::CharacterTokens(text) => {
                 if s.raw.as_deref() == Some("style") {
                     s.style.push_str(&text);
-                    if s.emit_export {
+                    // A printed message's sheet waits for its end (`end_style`).
+                    if s.emit_export && s.pictures.is_none() {
                         s.export.push_str(&text);
                     }
                 } else if s.raw.as_deref() != Some("script") {
@@ -213,16 +307,16 @@ impl TokenSink for Sink {
     }
 }
 fn scan(html: &str, emit_export: bool, collect_text: bool) -> Scan {
-    scan_into(html, emit_export, collect_text, String::new())
-}
-
-fn scan_into(html: &str, emit_export: bool, collect_text: bool, export: String) -> Scan {
-    let sink = Sink(RefCell::new(Scan {
+    let scan = Scan {
         emit_export,
         collect_text,
-        export,
         ..Default::default()
-    }));
+    };
+    scan_into(html, scan)
+}
+
+fn scan_into(html: &str, scan: Scan) -> Scan {
+    let sink = Sink(RefCell::new(scan));
     let tokenizer = Tokenizer::new(sink, Default::default());
     let input = BufferQueue::default();
     input.push_back(html.into());
@@ -230,6 +324,103 @@ fn scan_into(html: &str, emit_export: bool, collect_text: bool, export: String) 
     tokenizer.end();
     tokenizer.sink.0.into_inner()
 }
+/// A message's style sheet as its printed page has it (`export`). Selectors for `html`, `body`
+/// and `:root` name the elements that stand for them there. Each `@page`, however deep, becomes a
+/// rule that browsers don't know and leave out up to the same place (CSS Syntax 3, section
+/// 5.5.2), since the person who prints chooses the paper. All else stays as it is, also in a
+/// broken sheet.
+fn printed_sheet(css: &str) -> String {
+    use cssparser::Token as CssToken;
+
+    /// What a list of tokens is.
+    #[derive(Clone, Copy, PartialEq)]
+    enum List {
+        Rules,
+        Selector,
+        Other,
+    }
+    type Changes = Vec<(std::ops::Range<usize>, &'static str)>;
+
+    fn collect(parser: &mut cssparser::Parser<'_>, list: List, changes: &mut Changes) {
+        // Of the rule that is being read, if it starts with an `@`: whether it holds rules.
+        let mut at_rule = None;
+        // Whether that is `@scope`, which has selectors in parentheses.
+        let mut scope = false;
+        // The `:` or `.` right before, and where it is.
+        let mut before = None;
+        loop {
+            let start = parser.position().byte_index();
+            let Ok(token) = parser.next_including_whitespace_and_comments() else {
+                return;
+            };
+            let selector = list == List::Selector || (list == List::Rules && at_rule.is_none());
+            let mut mark = None;
+            let mut change = None;
+            let mut block = None;
+            match token {
+                CssToken::Colon => mark = Some((':', start)),
+                CssToken::Delim('.') => mark = Some(('.', start)),
+                CssToken::AtKeyword(name) => {
+                    if name.eq_ignore_ascii_case("page") {
+                        change = Some((start, "@not-printed"));
+                    }
+                    let holds_rules = ["media", "supports", "layer", "container", "scope"];
+                    let holds_rules = holds_rules.iter().any(|at| name.eq_ignore_ascii_case(at));
+                    at_rule = Some(holds_rules);
+                    scope = name.eq_ignore_ascii_case("scope");
+                }
+                CssToken::Ident(name) if selector => {
+                    let is = |other| name.eq_ignore_ascii_case(other);
+                    change = match before {
+                        None if is("html") => Some((start, "printed-html")),
+                        None if is("body") => Some((start, "printed-body")),
+                        Some((':', colon)) if is("root") => Some((colon, "[printed-root]")),
+                        _ => None,
+                    };
+                }
+                CssToken::Semicolon => at_rule = None,
+                CssToken::CurlyBracketBlock => {
+                    let rules = list == List::Rules && at_rule.take() == Some(true);
+                    block = Some(if rules { List::Rules } else { List::Other });
+                }
+                CssToken::Function(_) | CssToken::ParenthesisBlock => {
+                    block = Some(if selector || scope {
+                        List::Selector
+                    } else {
+                        List::Other
+                    });
+                }
+                CssToken::SquareBracketBlock => block = Some(List::Other),
+                _ => {}
+            }
+            before = mark;
+            if let Some((start, name)) = change {
+                changes.push((start..parser.position().byte_index(), name));
+            }
+            if let Some(list) = block {
+                // The parser refuses blocks more than 75 deep. The loop then reads on inside
+                // them, so that no `@page` is missed.
+                let _: Result<(), cssparser::ParseError<()>> = parser.parse_nested_block(|block| {
+                    collect(block, list, changes);
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    let mut changes = Changes::new();
+    collect(&mut cssparser::Parser::new(css), List::Rules, &mut changes);
+    let mut output = String::with_capacity(css.len());
+    let mut from = 0;
+    for (place, name) in changes {
+        output.push_str(&css[from..place.start]);
+        output.push_str(name);
+        from = place.end;
+    }
+    output.push_str(&css[from..]);
+    output
+}
+
 fn excessive_css(css: &str) -> bool {
     if css.len() > 512 * 1024 {
         return true;
@@ -367,7 +558,7 @@ fn readable_fallback(text: &str) -> String {
 /// Whether `value` is a web address, read the way URL parsers read it: they
 /// skip spaces and control characters before it and drop tabs and line
 /// breaks anywhere in it.
-fn is_remote(value: &str) -> bool {
+pub(crate) fn is_remote(value: &str) -> bool {
     let start: String = value
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
@@ -383,7 +574,7 @@ fn is_remote(value: &str) -> bool {
 /// a CSS parser reads them, escapes resolved. Any string that reads as a
 /// web address counts, since this only decides whether to offer loading
 /// remote content.
-fn css_remote(css: &str) -> bool {
+pub(crate) fn css_remote(css: &str) -> bool {
     css_tokens_remote(&mut cssparser::Parser::new(css), 0)
 }
 
@@ -454,6 +645,14 @@ impl<'a> ScannedHtml<'a> {
         readable_fallback(&self.scan.text)
     }
 
+    /// Its text as a page of its own, for when the rest can't be laid out.
+    pub fn as_text(&self) -> String {
+        format!(
+            "<pre style='margin:16px;font-size:16px;white-space:pre-wrap;overflow-wrap:anywhere;color:#111;background:#fff'>{}</pre>",
+            escape(&self.text())
+        )
+    }
+
     /// What to lay out, and a notice if that isn't the message as it came.
     pub fn bounded(&self) -> (Cow<'a, str>, Option<String>) {
         if self.html.len() > MAX_HTML_BYTES {
@@ -461,11 +660,7 @@ impl<'a> ScannedHtml<'a> {
         }
         if self.scan.excessive {
             return (
-                format!(
-                    "<pre style='margin:16px;font-size:16px;white-space:pre-wrap;overflow-wrap:anywhere;color:#111;background:#fff'>{}</pre>",
-                    escape(&self.text())
-                )
-                .into(),
+                self.as_text().into(),
                 Some(if self.scan.truncated { "Message text exceeds the display limit. Full content is available in the original source." } else { "Complex message shown as plain text." }.into()),
             );
         }
@@ -478,12 +673,63 @@ pub fn fallback(html: &str) -> String {
     ScannedHtml::new(html).text()
 }
 
-pub fn export_html(html: &str, print: bool) -> String {
+/// The page a browser opens `html` in.
+pub fn export_html(html: &str) -> String {
+    export(html, "", None)
+}
+
+/// What a printed message has beside its own HTML.
+pub(crate) struct PrintedPage<'a> {
+    /// What a browser calls the page, and suggests as the name of a PDF.
+    pub(crate) title: &'a str,
+    /// The HTML above the message.
+    pub(crate) head: &'a str,
+    pub(crate) pictures: Pictures,
+}
+
+/// The message's place on the printed page. What it positions stays in there (CSS Will Change 1,
+/// section 3), below the lines above it. Layout containment would do that too, but browsers don't
+/// make a page smaller for a wide table in there, which would be cut off. These can't be on the
+/// element with the shadow root: `:host` rules in there reach that one, and their important
+/// declarations go before the page's (CSS Scoping 1, section 3.3).
+const PRINTED_PLACE: &str =
+    "display:flow-root;position:relative;z-index:0;will-change:transform;font-size:medium";
+
+/// Before a message's own sheets. The first layer's important rules go before all others: a
+/// message with a page of its own, as word processors write them, would leave the lines above it
+/// on a sheet by themselves, and one with a fixed height would be cut off. Everything around the
+/// message is a block. In an inline element, Chromium leaves the rest of the sheet empty below a
+/// picture taller than one, and adds empty sheets.
+const PRINTED_SHEET: &str = "<style>@layer{:host,*{page:auto!important}\
+     printed-html,printed-body{height:auto!important;min-height:0!important;\
+     max-height:none!important;overflow:visible!important}}\
+     :host,printed-html,printed-body{display:block}</style>";
+
+/// Prints once everything is here. Browsers from before 2024 leave the template as it is, so this
+/// gives the message its shadow root there. `rem` counts from the page's own `<html>`, which takes
+/// the size from the message's.
+const PRINT: &str = "addEventListener('load',()=>print());\
+     const message=document.querySelector('printed-message'),\
+     template=message.querySelector('template');\
+     if(template){message.attachShadow({mode:'open'}).append(template.content);template.remove()}\
+     document.documentElement.style.fontSize=\
+     getComputedStyle(message.shadowRoot.querySelector('printed-html')).fontSize";
+
+/// The page `html` prints as, which opens the browser's print dialog.
+pub(crate) fn print_html(html: &str, page: PrintedPage<'_>) -> String {
+    let title = format!("<title>{}</title>", escape(page.title));
+    export(html, &title, Some((page.head, page.pictures)))
+}
+
+/// A printed message is in a shadow root, which its style sheets don't reach out of (CSS Scoping
+/// 1, section 3). So whatever they hold, the page and the lines above the message keep their look.
+fn export(html: &str, title: &str, print: Option<(&str, Pictures)>) -> String {
     // Exports never fetch live remote content. Embedded MIME resources remain
     // available; explicit clicked links still open normally in the browser.
-    const PRINT: &str = "window.addEventListener('load',()=>window.print())";
     use base64::Engine;
     use sha2::{Digest, Sha256};
+    let (head, pictures) = print.map_or(("", None), |(head, pictures)| (head, Some(pictures)));
+    let print = pictures.is_some();
     let policy = if print {
         format!(
             "script-src 'sha256-{}'",
@@ -492,21 +738,33 @@ pub fn export_html(html: &str, print: bool) -> String {
     } else {
         "script-src 'none'".into()
     };
-    let prefix = format!(
-        "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; {policy}; base-uri 'none'; form-action 'none'\"></head><body>"
+    let start = format!(
+        "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; {policy}; base-uri 'none'; form-action 'none'\">{title}</head>"
     );
-    let mut output = scan_into(html, true, false, prefix).export;
-    if print {
-        output.push_str("<script>");
-        output.push_str(PRINT);
-        output.push_str("</script>");
+    let scan = Scan {
+        emit_export: true,
+        pictures,
+        ..Default::default()
+    };
+    let scan = scan_into(html, scan);
+    let message = scan.export;
+    if !print {
+        return format!("{start}<body>{message}</body></html>");
     }
-    output.push_str("</body></html>");
-    output
+    let colors = scan.printed_colors;
+    let html = scan.printed_html.unwrap_or_default();
+    let body = scan.printed_body.unwrap_or_default();
+    format!(
+        "{start}<body{colors} style=\"margin:0\">{head}<div style=\"{PRINTED_PLACE}\">\
+         <printed-message><template shadowrootmode=\"open\">{PRINTED_SHEET}<printed-html printed-root{html}>\
+         <printed-body{body}>{message}</printed-body></printed-html></template></printed-message></div>\
+         <script>{PRINT}</script></body></html>"
+    )
 }
 
-/// The largest message whose style sheets a quote copies onto its elements.
-/// Replies are built as the composer opens, so bigger ones skip that work.
+/// The largest message, without its pictures, whose style sheets a quote copies
+/// onto its elements. Replies are built as the composer opens, so bigger ones
+/// skip that work.
 const MAX_INLINED_HTML_BYTES: usize = 2 * 1024 * 1024;
 
 /// One direction per blockquote, in opening order. A quote can start with
@@ -596,6 +854,8 @@ pub(crate) fn open_quote(block: &mut String, rtl: bool) {
 pub(crate) struct QuotedBody {
     pub(crate) html: String,
     pub(crate) rtl: bool,
+    /// It has style sheets whose rules aren't on the elements, as it's too big for that.
+    pub(crate) unstyled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -820,6 +1080,7 @@ pub(crate) fn quoted_body(html: &str) -> QuotedBody {
     }
     let html = &html[..html.floor_char_boundary(html.len().min(MAX_HTML_BYTES))];
     let inlined = inline_style_sheets(html);
+    let unstyled = inlined.is_none() && contains_ascii_case_insensitive(html, b"<style");
     let html = inlined.as_deref().unwrap_or(html);
     let sink = QuoteSink(RefCell::new(Quote {
         output: String::with_capacity(html.len()),
@@ -853,15 +1114,122 @@ pub(crate) fn quoted_body(html: &str) -> QuotedBody {
     QuotedBody {
         html: quote.output,
         rtl,
+        unstyled,
+    }
+}
+
+/// The addresses of the pictures that HTML holds itself, out of the way while it's read.
+pub(crate) struct TakenPictures(Vec<String>);
+
+/// What the short address starts with that stands for a taken picture.
+pub(crate) const PICTURE: &str = "cid:flectar-picture-";
+
+pub(crate) fn take_pictures(html: &str) -> (String, TakenPictures) {
+    let mut without = String::with_capacity(html.len().min(MAX_INLINED_HTML_BYTES));
+    let mut pictures = Vec::new();
+    let mut rest = html;
+    while let Some(start) = picture_start(rest) {
+        let (before, picture) = rest.split_at(start);
+        // In quotes, the address may be broken into lines.
+        let quote = before.chars().next_back();
+        let quote = quote.filter(|character| matches!(character, '"' | '\''));
+        let end = picture
+            .find(|character: char| match (character, quote) {
+                ('<' | '>', _) => true,
+                (_, Some(quote)) => character == quote,
+                _ => matches!(character, '"' | '\'' | ')') || character.is_ascii_whitespace(),
+            })
+            .unwrap_or(picture.len());
+        without.push_str(before);
+        without.push_str(PICTURE);
+        without.push_str(&pictures.len().to_string());
+        pictures.push(picture[..end].to_owned());
+        rest = &picture[end..];
+    }
+    without.push_str(rest);
+    (without, TakenPictures(pictures))
+}
+
+/// Where the first picture's address starts, whose scheme and type may be in capitals.
+fn picture_start(html: &str) -> Option<usize> {
+    const SCHEME: &str = "data";
+    let is = |range: std::ops::Range<usize>, wanted: &str| {
+        html.get(range)
+            .is_some_and(|found| found.eq_ignore_ascii_case(wanted))
+    };
+    html.match_indices(':').find_map(|(colon, _)| {
+        let start = colon.checked_sub(SCHEME.len())?;
+        (is(start..colon, SCHEME) && is(colon + 1..colon + 7, "image/")).then_some(start)
+    })
+}
+
+impl TakenPictures {
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    /// Whether they take over [`MAX_INLINED_HTML_BYTES`] more room in `html` than they did
+    /// where they came from, as a large one does that a rule of a style sheet gives to many
+    /// elements.
+    pub(crate) fn have_grown_in(&self, html: &str) -> bool {
+        let mut used = 0;
+        for piece in html.split(PICTURE).skip(1) {
+            let digits = piece
+                .find(|character: char| !character.is_ascii_digit())
+                .unwrap_or(piece.len());
+            let picture = piece[..digits]
+                .parse()
+                .ok()
+                .and_then(|at: usize| self.0.get(at));
+            used += picture.map_or(0, String::len);
+        }
+        used > self.0.iter().map(String::len).sum::<usize>() + MAX_INLINED_HTML_BYTES
+    }
+
+    pub(crate) fn put_back(&self, html: &str) -> String {
+        let mut pieces = html.split(PICTURE);
+        let mut whole = pieces.next().unwrap_or_default().to_owned();
+        for piece in pieces {
+            let digits = piece
+                .find(|character: char| !character.is_ascii_digit())
+                .unwrap_or(piece.len());
+            match piece[..digits]
+                .parse()
+                .ok()
+                .and_then(|at: usize| self.0.get(at))
+            {
+                Some(picture) => {
+                    whole.push_str(picture);
+                    whole.push_str(&piece[digits..]);
+                }
+                None => {
+                    whole.push_str(PICTURE);
+                    whole.push_str(piece);
+                }
+            }
+        }
+        whole
     }
 }
 
 /// `html` with its style sheets' rules copied onto the elements they match,
 /// or `None` when it has no sheet or is too big to do that as a reply opens.
 fn inline_style_sheets(html: &str) -> Option<String> {
-    if html.len() > MAX_INLINED_HTML_BYTES || !contains_ascii_case_insensitive(html, b"<style") {
+    if !contains_ascii_case_insensitive(html, b"<style") {
         return None;
     }
+    if html.len() <= MAX_INLINED_HTML_BYTES {
+        return with_styles_inlined(html);
+    }
+    let (text, pictures) = take_pictures(html);
+    if text.len() > MAX_INLINED_HTML_BYTES {
+        return None;
+    }
+    let inlined = with_styles_inlined(&text)?;
+    (!pictures.have_grown_in(&inlined)).then(|| pictures.put_back(&inlined))
+}
+
+fn with_styles_inlined(html: &str) -> Option<String> {
     // css-inline writes its result out with a call per nested element, on
     // the thread the composer opens on. Markup the reader shows as text, such
     // as thousands of nested elements, would overflow that thread's stack.
@@ -1149,6 +1517,34 @@ mod tests {
         assert!(quoted_body(&html).html.starts_with("<p>x</p>"));
     }
     #[test]
+    fn photos_leave_a_quote_the_look_of_its_style_sheets() {
+        let photo = format!(
+            "data:image/jpeg;base64,{}",
+            "A".repeat(MAX_INLINED_HTML_BYTES)
+        );
+        let html = format!("<style>p{{color:red}}</style><p>x</p><img src=\"{photo}\">");
+        let quoted = quoted_body(&html);
+        assert!(!quoted.unstyled);
+        assert!(quoted.html.contains("style=\"color:"), "its look");
+        assert!(quoted.html.contains(&format!("src=\"{photo}\"")));
+
+        // A small one can be there as often as a rule gives it to a line.
+        let small = format!("data:image/png;base64,{}", "B".repeat(1000));
+        let html = format!(
+            "<style>p{{background:url({small})}}</style><p>x</p><p>y</p><img src=\"{photo}\">"
+        );
+        let quoted = quoted_body(&html);
+        assert!(!quoted.unstyled);
+        assert_eq!(quoted.html.matches(&small).count(), 2);
+        assert_eq!(quoted.html.matches(&photo).count(), 1);
+
+        // A large one would make the quote too long.
+        let html = format!("<style>p{{background:url({photo})}}</style><p>x</p><p>y</p>");
+        let quoted = quoted_body(&html);
+        assert!(quoted.unstyled);
+        assert!(quoted.html.len() < photo.len());
+    }
+    #[test]
     fn escaping_reserves_only_the_final_unicode_output() {
         let text = "<&\"é👩‍🚀>".repeat(10_000);
         let escaped = escape(&text);
@@ -1291,23 +1687,251 @@ mod tests {
         assert!(fallback(&html).starts_with("Visible recovery"));
     }
 
+    fn printed(pictures: Pictures) -> PrintedPage<'static> {
+        PrintedPage {
+            title: "Plans <1>",
+            head: "<p id=head>From: Ada</p>",
+            pictures,
+        }
+    }
+
+    /// The message on a printed page.
+    fn in_shadow_root(page: &str) -> &str {
+        let (_, message) = page
+            .split_once("<template shadowrootmode=\"open\">")
+            .unwrap();
+        message.split_once("</template>").unwrap().0
+    }
+
+    #[test]
+    fn a_printed_message_has_its_head_and_the_pictures_its_reader_shows() {
+        let picture = Picture {
+            data: "data:image/png;base64,AAAA".into(),
+            width: 300,
+        };
+        let pictures = Pictures::from([("https://example.com/a.png?x=1&y=2".to_owned(), picture)]);
+        let html = "<picture><source srcset='https://example.com/a.webp'>\
+             <img src='https://example.com/a.png?x=1&amp;y=2' srcset='https://example.com/b.png 2x' \
+             loading=lazy onerror='bad()' alt='A &quot;plan&quot;'></picture>\
+             <img src='https://example.com/a.png?x=1&amp;y=2' width=40>\
+             <img src='https://example.com/not-shown.png'>";
+        let page = print_html(html, printed(pictures));
+        assert!(page.contains("<title>Plans &lt;1&gt;</title>"));
+        assert!(page.contains("<p id=head>From: Ada</p><div "));
+        assert!(page.contains(
+            "<picture><img src=\"data:image/png;base64,AAAA\" alt=\"A &quot;plan&quot;\" width=\"300\"></picture>"
+        ));
+        assert!(page.contains("<img src=\"data:image/png;base64,AAAA\" width=\"40\">"));
+        assert!(page.contains("<img src=\"https://example.com/not-shown.png\">"));
+        // The browser gets the message as it is.
+        let browser = export_html(html);
+        assert!(browser.contains("srcset=") && !browser.contains("AAAA"));
+        assert!(!browser.contains("<title>"));
+    }
+
+    #[test]
+    fn a_printed_messages_styles_stay_with_it() {
+        let html = "<html class=mail style='font-size: 20px'><head><style>\
+             :root { --ink: #223344 } html, body { height: 10px; overflow: hidden } \
+             html.mail body { font-weight: 700 } body > p { color: var(--ink) }</style></head>\
+             <body bgcolor=white onload='bad()' style='font-family: \"Some Font\"'>\
+             <p>Hello</p><i style='color: #223344'>Ink</i></body></html>";
+        let page = print_html(html, printed(Pictures::new()));
+        let (before, _) = page.split_once("<template ").unwrap();
+        let (_, after) = page.split_once("</template>").unwrap();
+        assert!(before.contains("<body bgcolor=\"white\" style=\"margin:0\"><p id=head>"));
+        assert!(before.ends_with(&format!("<div style=\"{PRINTED_PLACE}\"><printed-message>")));
+        assert!(!before.contains("<style"));
+        let script = format!("</printed-message></div><script>{PRINT}</script></body></html>");
+        assert_eq!(after, script);
+
+        let message = in_shadow_root(&page);
+        assert!(message.contains("<printed-body bgcolor=\"white\" style=\"font-family: &quot;"));
+        assert!(!message.contains("bad()"));
+        let mut document = blitz_html::HtmlDocument::from_html(message, Default::default());
+        document.resolve(0.0);
+        let style = |selector: &str| {
+            let node = document.query_selector(selector).unwrap();
+            let node = document.get_node(node.unwrap_or_else(|| panic!("{selector} in {message}")));
+            node.unwrap().primary_styles().unwrap().clone()
+        };
+        let text = style("printed-html.mail > printed-body > p");
+        assert_eq!(text.clone_font_weight().value(), 700.0);
+        assert_eq!(text.clone_font_size().computed_size().px(), 20.0);
+        let ink = style("i").clone_color();
+        assert_eq!(text.clone_color(), ink);
+        for element in ["printed-html", "printed-body"] {
+            assert!(style(element).clone_height().is_auto(), "{element}");
+        }
+
+        // A message can leave these elements out, and its styles name them still.
+        let part = print_html(
+            "<style>body{color:red}</style><p>Hello</p>",
+            printed(Pictures::new()),
+        );
+        assert!(in_shadow_root(&part).ends_with(
+            "<printed-html printed-root><printed-body><style>printed-body{color:red}</style>\
+             <p>Hello</p></printed-body></printed-html>"
+        ));
+        assert!(!export_html(html).contains("printed-"));
+    }
+
+    #[test]
+    fn a_printed_message_has_only_blocks_around_it() {
+        let page = print_html("<p>Hello</p>", printed(Pictures::new()));
+        // The document here has no shadow roots, so the host's rules name the element itself.
+        let message = in_shadow_root(&page).replace(":host", "printed-message");
+        let html = format!("<printed-message>{message}</printed-message>");
+        let mut document = blitz_html::HtmlDocument::from_html(&html, Default::default());
+        document.resolve(0.0);
+        for element in ["printed-message", "printed-html", "printed-body"] {
+            let node = document.query_selector(element).unwrap().unwrap();
+            let style = document.get_node(node).unwrap().primary_styles().unwrap();
+            assert!(!style.clone_display().is_inline_flow(), "{element}");
+        }
+    }
+
+    #[test]
+    fn a_printed_sheet_names_the_messages_own_page() {
+        for (css, expected) in [
+            (
+                "html,BODY{color:red}",
+                "printed-html,printed-body{color:red}",
+            ),
+            (
+                "html.a body#b>p{x:y}:root:not(body *){x:y}",
+                "printed-html.a printed-body#b>p{x:y}[printed-root]:not(printed-body *){x:y}",
+            ),
+            (
+                "@media print{body:hover{x:y}@layer a{html{x:y}}}body{x:y}",
+                "@media print{printed-body:hover{x:y}@layer a{printed-html{x:y}}}printed-body{x:y}",
+            ),
+            (
+                "@import url(a.css);body{x:y}",
+                "@import url(a.css);printed-body{x:y}",
+            ),
+            ("<!-- body{x:y} -->", "<!-- printed-body{x:y} -->"),
+            (
+                "@scope (body) to (.body){p{x:y}}",
+                "@scope (printed-body) to (.body){p{x:y}}",
+            ),
+        ] {
+            assert_eq!(printed_sheet(css), expected);
+        }
+        for css in [
+            ".body,#html,[body],body-x,.root{color:red}",
+            "p{grid-area:body;content:'body'}",
+            "@font-face{font-family:body}@keyframes body{from{x:y}}",
+            "/* body{} */",
+        ] {
+            assert_eq!(printed_sheet(css), css);
+        }
+    }
+
+    #[test]
+    fn a_printed_message_leaves_the_paper_to_the_person() {
+        for (css, expected) in [
+            (
+                "@page{margin:0}p{color:red}",
+                "@not-printed{margin:0}p{color:red}",
+            ),
+            (
+                "@PAGE Part:first {size:a5}",
+                "@not-printed Part:first {size:a5}",
+            ),
+            ("@p\\61ge{margin:0}", "@not-printed{margin:0}"),
+            ("@page;p{}", "@not-printed;p{}"),
+            (
+                "@media print{@page{size:a5}}",
+                "@media print{@not-printed{size:a5}}",
+            ),
+            (
+                "@supports (color:red){@media print{@page{size:a5}}}",
+                "@supports (color:red){@media print{@not-printed{size:a5}}}",
+            ),
+            (
+                "@layer a{@page{size:a5}}",
+                "@layer a{@not-printed{size:a5}}",
+            ),
+            (
+                "@container (width>1px){@scope (p){@page{size:a5}}}",
+                "@container (width>1px){@scope (p){@not-printed{size:a5}}}",
+            ),
+            (
+                "div{@page{size:a5}color:red}",
+                "div{@not-printed{size:a5}color:red}",
+            ),
+            // Sheets that are broken or cut off.
+            (
+                "p{color:red}}@page{size:a5",
+                "p{color:red}}@not-printed{size:a5",
+            ),
+            ("p{(]@page{size:a5}", "p{(]@not-printed{size:a5}"),
+            (
+                "p::after{content:'a\n}@page{size:a5}",
+                "p::after{content:'a\n}@not-printed{size:a5}",
+            ),
+            ("a{b:url(x y)}@page{", "a{b:url(x y)}@not-printed{"),
+        ] {
+            assert_eq!(printed_sheet(css), expected);
+        }
+        for css in [
+            "p::after{content:'@page{size:a5}'}",
+            "p::after{content:\"@page",
+            "/* @page{size:a5} */p{color:red}",
+            "p{color:red}/* @page",
+            "a{background:url(@page{size:a5})}",
+            "@page-like{color:red}@media print{.page{page:Part}}",
+            "\u{feff}p { font-family : 'Ünï' }\r\n<!-- .a{} -->",
+            "",
+        ] {
+            assert_eq!(printed_sheet(css), css);
+        }
+        // Deeper than the parser goes.
+        let deep = "@media print{".repeat(200);
+        assert_eq!(
+            printed_sheet(&format!("{deep}@page{{size:a5}}")),
+            format!("{deep}@not-printed{{size:a5}}")
+        );
+
+        // The tokenizer hands a sheet over in parts.
+        let html = "<style>@media print {\n@page\n{ size: a5 }\n}\np { color: red }</style>\
+             <p>Hello</p><style>@page { size: a5 }";
+        let page = print_html(html, printed(Pictures::new()));
+        assert!(page.contains(
+            "<style>@media print {\n@not-printed\n{ size: a5 }\n}\np { color: red }</style>"
+        ));
+        assert!(page.contains("<style>@not-printed { size: a5 }"));
+        assert!(!page.contains("@page"));
+        assert!(export_html(html).contains("@page\n{ size: a5 }"));
+    }
+
     #[test]
     fn browser_and_print_exports_retain_message_and_inline_directions() {
         let html = "<html dir=rtl><body dir=ltr onload='unexpected()'>\
                     <p dir=auto>موعد <bdi dir=ltr>Ada!</bdi></p>\
                     <p dir=rtl>שלום</p><script>unexpected()</script></body></html>";
         for print in [false, true] {
-            let exported = export_html(html, print);
+            let exported = if print {
+                print_html(html, printed(Pictures::new()))
+            } else {
+                export_html(html)
+            };
             assert!(!exported.contains("unexpected"));
             assert!(exported.contains("img-src data:"));
-            assert_eq!(exported.contains("window.print()"), print);
+            assert_eq!(exported.contains("print()"), print);
+            let (exported, page) = if print {
+                (in_shadow_root(&exported).to_owned(), "printed-")
+            } else {
+                (exported, "")
+            };
             let doc = blitz_html::HtmlDocument::from_html(&exported, Default::default());
             for selector in [
-                "html[dir=rtl] > body[dir=ltr] > p[dir=auto] > bdi[dir=ltr]",
-                "body > p[dir=rtl]",
+                format!("{page}html[dir=rtl] > {page}body[dir=ltr] > p[dir=auto] > bdi[dir=ltr]"),
+                format!("{page}body > p[dir=rtl]"),
             ] {
                 assert!(
-                    doc.query_selector(selector).unwrap().is_some(),
+                    doc.query_selector(&selector).unwrap().is_some(),
                     "{exported}"
                 );
             }
@@ -1320,7 +1944,6 @@ mod tests {
         assert!(bounded_html(&html).1.is_some());
         let exported = export_html(
             "<meta http-equiv='refresh' content='0;url=https://evil.test'><p>Hello</p><script>bad()</script>",
-            false,
         );
         assert!(!exported.contains("refresh"));
         assert!(!exported.contains("bad()"));
@@ -1340,10 +1963,8 @@ mod tests {
                 .is_some()
         );
         assert!(bounded_html("<div style='display:grid;grid-template-columns:repeat(1000000,1px)'>Large grid</div>").1.is_some());
-        assert!(export_html("<p>Print</p>", true).contains("script-src 'sha256-"));
-        assert!(
-            !export_html("<body onload='steal()'><script>steal()</script>", true)
-                .contains("steal()")
-        );
+        let print = |html: &str| print_html(html, printed(Pictures::new()));
+        assert!(print("<p>Print</p>").contains("script-src 'sha256-"));
+        assert!(!print("<body onload='steal()'><script>steal()</script>").contains("steal()"));
     }
 }

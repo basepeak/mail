@@ -7,13 +7,14 @@
 //! the button that needs its field filled (#1522).
 
 use flectar_mail::{
-    AccountImport, AccountMailPreferences, AccountRow, AddressBooksUi, AppWindow,
+    AccountDiscovery, AccountImport, AccountMailPreferences, AccountRow, AddressBooksUi, AppWindow,
     CalendarAgendaNavigation, CalendarAgendaRow, CalendarConnectionRow, CalendarEditorCalendars,
     CalendarEditorForm, CalendarEditorTarget, CalendarEditorTimes, CalendarEventRow,
-    CalendarSourceRow, CalendarsUi, CompanyDirectory, ComposerUi, ContactImport, EmailTemplateRow,
-    FilesUi, FormFocus, InstalledFonts, MailAttachments, MailRules, MailboxRow, MenuCommands,
-    MotionSettings, MovePickerUi, MoveTargetRow, ProfileEditor, SavedSearchUi, SidebarRow,
-    SidebarRowKind, SyncUi, TemplateForm, UnsavedChanges, UnsavedForm, Unsubscribe, WhenUi,
+    CalendarSourceRow, CalendarsUi, CompanyDirectory, ComposerUi, ContactEditor, ContactImport,
+    EmailTemplateRow, FilesUi, FormFocus, InstalledFonts, MailAttachments, MailRules, MailboxRow,
+    MenuCommands, MotionSettings, MovePickerUi, MoveTargetRow, ProfileEditor, SavedSearchUi,
+    SidebarRow, SidebarRowKind, SyncUi, TemplateForm, UnsavedChanges, UnsavedForm, Unsubscribe,
+    WhenUi,
 };
 use i_slint_core::accessibility::{
     AccessibilityAction, AccessibleStringProperty, SupportedAccessibilityAction,
@@ -446,7 +447,7 @@ type Opened = Result<(), String>;
 /// that a phone's keyboard comes up with it.
 type Form = (&'static str, fn(&App) -> Opened, bool);
 
-const FORMS: [Form; 53] = [
+const FORMS: [Form; 55] = [
     // Over mail.
     ("New folder", |app| app.press("New folder"), true),
     (
@@ -487,6 +488,14 @@ const FORMS: [Form; 53] = [
         "Import contacts",
         |app| {
             app.app.global::<ContactImport>().set_stage("review".into());
+            Ok(())
+        },
+        false,
+    ),
+    (
+        "New email template",
+        |app| {
+            template_from_message(app);
             Ok(())
         },
         false,
@@ -751,6 +760,14 @@ const FORMS: [Form; 53] = [
             app.settings("Accounts");
             app.app.set_account_form_open(true);
             Ok(())
+        },
+        false,
+    ),
+    (
+        "Connect Gmail",
+        |app| {
+            app.settings("Accounts");
+            app.press("Add Gmail")
         },
         false,
     ),
@@ -1144,6 +1161,40 @@ fn a_template_being_edited_holds_the_keyboard() {
     app.app.hide().unwrap();
 }
 
+/// The editor of a template made from a message, as its menu opens it.
+fn template_from_message(app: &App) {
+    let template = app.app.global::<TemplateForm>();
+    let text = |text: &str| text.into();
+    template.invoke_start(-1, text("Prices"), text(""), text("Prices"), text("100"));
+    template.set_from_message(true);
+}
+
+/// It gives the focus back to the control that opened it, also after the
+/// question about its changes.
+#[test]
+fn a_template_from_a_message_gives_the_focus_back() {
+    let app = App::new();
+    let template = app.app.global::<TemplateForm>();
+    for changed in [false, true] {
+        app.tab_to("Calendar");
+        let opener = app.focused();
+        template_from_message(&app);
+        app.settle();
+        assert_eq!(app.focused_label(), "Template name");
+        if changed {
+            template.set_body("120".into());
+        }
+        app.key(Key::Escape);
+        if changed {
+            assert!(template.get_from_message(), "its changes stay for now");
+            app.press("Discard changes").unwrap();
+        }
+        assert!(!template.get_from_message() && !template.get_editing());
+        assert!(app.focused() == opener, "with changes: {changed}");
+    }
+    app.app.hide().unwrap();
+}
+
 /// A form that is left in the middle of a word asks about it, whichever way it
 /// is left.
 #[test]
@@ -1528,6 +1579,124 @@ fn a_word_goes_with_its_field() {
     app.app.hide().unwrap();
 }
 
+/// Return in a field connects Gmail once the address and the app password are
+/// there, in Settings and on the welcome screen (#1719).
+#[test]
+fn return_connects_gmail() {
+    let app = App::new();
+    let connected = Rc::new(Cell::new(0));
+    let count = connected.clone();
+    app.app
+        .on_add_password_account(move |_, _, _, _, _, _, _, _, _| count.set(count.get() + 1));
+    // The app fills in Gmail's servers as the form opens.
+    let form = app.app.as_weak();
+    app.app
+        .global::<AccountDiscovery>()
+        .on_use_gmail_servers(move || {
+            let form = form.unwrap();
+            form.set_incoming_host("imap.gmail.com".into());
+            form.set_smtp_host("smtp.gmail.com".into());
+        });
+    for settings in [true, false] {
+        connected.set(0);
+        if settings {
+            app.settings("Accounts");
+            app.press("Add Gmail").unwrap();
+            assert_eq!(app.focused_label(), "Email address");
+        } else {
+            app.reset();
+            app.app.set_connected_accounts(model(Vec::new()));
+            app.settle();
+            app.press("Use a Gmail app password").unwrap();
+            app.tab_to("Email address");
+        }
+        for key in ["j", "@", "b"] {
+            app.key(key);
+        }
+        app.key(Key::Return);
+        assert_eq!(connected.get(), 0, "without the password");
+        app.tab_to("Google app password");
+        app.key("p");
+        app.key(Key::Return);
+        assert_eq!(connected.get(), 1, "settings: {settings}");
+        assert_eq!(app.app.get_account_email(), "j@b");
+        app.app.set_account_setup_in_progress(true);
+        app.key(Key::Return);
+        assert_eq!(connected.get(), 1, "while it connects");
+        app.app.set_account_setup_in_progress(false);
+        app.app.set_account_form_open(false);
+        app.settle();
+    }
+    app.app.hide().unwrap();
+}
+
+/// A new contact has the cursor in its first name, also after the question
+/// about the one before it (#1809). A phone's keyboard waits for a tap.
+#[test]
+fn a_new_contact_starts_with_its_name() {
+    let app = App::new();
+    let weak = app.app.as_weak();
+    app.app
+        .on_new_contact(move || weak.unwrap().set_contact_has_selection(true));
+    app.app.set_active_view("contacts".into());
+    app.settle();
+    app.press("New contact").unwrap();
+    assert_eq!(app.focused_label(), "FIRST NAME");
+    let unsaved = Rc::new(Cell::new(true));
+    let editor = app.app.global::<ContactEditor>();
+    editor.on_unsaved({
+        let unsaved = unsaved.clone();
+        move || unsaved.get()
+    });
+    editor.on_discard(move || unsaved.set(false));
+    app.click(&app.button("New contact").unwrap());
+    app.press("Discard changes").unwrap();
+    assert_eq!(app.focused_label(), "FIRST NAME");
+    app.app.global::<FormFocus>().set_on_screen_keyboard(true);
+    app.click(&app.button("New contact").unwrap());
+    assert!(!app.keyboard_up());
+    app.app.hide().unwrap();
+}
+
+/// On a phone too a new contact shows the top of its form, where the one
+/// before it was scrolled down.
+#[test]
+fn a_new_contact_shows_its_top_without_a_keyboard() {
+    let app = App::new();
+    let weak = app.app.as_weak();
+    app.app
+        .on_new_contact(move || weak.unwrap().set_contact_has_selection(true));
+    app.app.global::<FormFocus>().set_on_screen_keyboard(true);
+    app.app
+        .window()
+        .set_size(slint::PhysicalSize::new(1320, 500));
+    app.app.set_active_view("contacts".into());
+    app.settle();
+    app.press("New contact").unwrap();
+    let top = || {
+        let name = app.find(|item| label(item).as_deref() == Some("FIRST NAME"));
+        let name = name.unwrap();
+        name.map_to_window(name.geometry().origin).y
+    };
+    let first = top();
+    app.app
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(1000.0, 300.0),
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+    app.settle();
+    // The wheel's glide ends first.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    app.settle();
+    assert_ne!(top(), first, "it is scrolled");
+    app.press("New contact").unwrap();
+    assert_eq!(top(), first, "the top shows");
+    assert!(!app.keyboard_up());
+    app.app.hide().unwrap();
+}
+
 /// Escape closes the email templates whichever of their buttons was used
 /// (#1609).
 #[test]
@@ -1758,7 +1927,7 @@ type Filled = (
     &'static str,
 );
 
-const FILLED: [Filled; 14] = [
+const FILLED: [Filled; 15] = [
     (
         "an event",
         |app| {
@@ -1858,6 +2027,15 @@ const FILLED: [Filled; 14] = [
             "IMAP server",
             "SMTP server",
         ],
+        "Connect account",
+    ),
+    (
+        "Gmail with an app password",
+        |app| {
+            app.settings("Accounts");
+            app.press("Add Gmail")
+        },
+        &["Email address", "Google app password"],
         "Connect account",
     ),
     (

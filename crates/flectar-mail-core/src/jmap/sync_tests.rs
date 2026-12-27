@@ -40,6 +40,12 @@ fn open_context(dir: &std::path::Path) -> SyncCtx {
 async fn fixture() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
     let dir = tempfile::tempdir().unwrap();
     let ctx = open_context(dir.path());
+    let config = jmap_account(&ctx).await;
+    (dir, ctx, config)
+}
+
+/// Adds the account of [`fixture`].
+async fn jmap_account(ctx: &SyncCtx) -> AccountConfig {
     let mut config = ctx
         .db
         .write(|conn| {
@@ -50,8 +56,24 @@ async fn fixture() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
         })
         .await
         .unwrap();
+    change_history(ctx, MailHistory::All).await;
     config.settings.mail_history = MailHistory::All;
-    (dir, ctx, config)
+    config
+}
+
+/// Stores another mail history for the account, as
+/// `Core::set_account_mail_history` does.
+async fn change_history(ctx: &SyncCtx, history: MailHistory) {
+    ctx.db
+        .write(move |conn| {
+            let mut settings = repo::accounts::get_config(conn, 1)?.unwrap().settings;
+            settings.mail_history = history;
+            repo::accounts::set_settings(conn, 1, &settings)?;
+            conn.execute("UPDATE jmap_sync_state SET email_state = NULL", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 async fn seed_snoozed_thread(ctx: &SyncCtx, wake_at: i64) -> i64 {
@@ -125,6 +147,15 @@ struct MockJmap {
     max_objects_in_get: usize,
     /// The most changes a /set call takes, 500 when not given.
     max_objects_in_set: Option<usize>,
+    /// The `maxConcurrentRequests` it says it takes.
+    takes_at_once: usize,
+    /// It refuses a request while it answers another one, whatever it says it
+    /// takes.
+    one_at_a_time: bool,
+    /// It refuses the first request after one that cancels a submission.
+    full_after_cancel: AtomicBool,
+    /// The requests it is answering.
+    answering: Arc<AtomicUsize>,
     /// How long to hold back the answer to a method call.
     delay: Option<fn(&str, &Value) -> Option<Duration>>,
     /// The longest the server holds a submission, in seconds.
@@ -137,6 +168,8 @@ struct MockJmap {
     forget_seen: bool,
     /// What a download of these blobs returns; any other is a short message.
     blobs: Vec<(&'static str, &'static str)>,
+    /// How long a download takes, in ten pieces.
+    slow_downloads: Option<Duration>,
     /// Email/query refuses to search headers, as a server may (RFC 8621
     /// section 4.4.1).
     no_header_search: bool,
@@ -181,6 +214,9 @@ struct MockJmap {
     pages_overlap: bool,
     /// Another device sends this Email right before each Email/import.
     sent_meanwhile: Option<&'static str>,
+    /// Another app replaces `E1` with this Email and sends that, right before
+    /// each Email/import.
+    replaced_meanwhile: Option<&'static str>,
     /// Email/import takes no mail.
     refuse_imports: bool,
     /// EmailSubmission/set sends at once what it was asked to hold.
@@ -293,12 +329,17 @@ impl Default for MockJmap {
             // One Email/get object per page.
             max_objects_in_get: 1,
             max_objects_in_set: None,
+            takes_at_once: 4,
+            one_at_a_time: false,
+            full_after_cancel: AtomicBool::new(false),
+            answering: Arc::default(),
             delay: None,
             max_delayed_send: 0,
             submissions: Arc::new(std::sync::Mutex::new(Vec::new())),
             seen: Arc::default(),
             forget_seen: false,
             blobs: Vec::new(),
+            slow_downloads: None,
             no_header_search: false,
             refuse_updates: false,
             updates_too_fast: false,
@@ -316,6 +357,7 @@ impl Default for MockJmap {
             never_rests: false,
             pages_overlap: false,
             sent_meanwhile: None,
+            replaced_meanwhile: None,
             refuse_imports: false,
             ignore_holds: false,
             gone: Vec::new(),
@@ -379,7 +421,7 @@ impl MockJmap {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let core = json!({
             "maxSizeUpload": 50_000_000, "maxConcurrentUpload": 4,
-            "maxSizeRequest": 10_000_000, "maxConcurrentRequests": 4,
+            "maxSizeRequest": 10_000_000, "maxConcurrentRequests": self.takes_at_once,
             "maxCallsInRequest": 16, "maxObjectsInGet": self.max_objects_in_get,
             "maxObjectsInSet": self.max_objects_in_set.unwrap_or(500),
             "collationAlgorithms": []
@@ -556,7 +598,23 @@ impl MockJmap {
             }
             let mut status = "200 OK";
             let mut hold = Duration::ZERO;
-            let response = if download {
+            let request = !get && !upload;
+            let beside = request && self.answering.fetch_add(1, Ordering::SeqCst) > 0;
+            let cancelled = calls.lock().unwrap().last().is_some_and(|(method, args)| {
+                method == "EmailSubmission/set" && !args["update"].is_null()
+            });
+            let full = request && cancelled && self.full_after_cancel.swap(false, Ordering::SeqCst);
+            let refused = full || (beside && self.one_at_a_time);
+            let response = if refused {
+                let refused = ("refused request".to_owned(), Value::Null);
+                calls.lock().unwrap().push(refused);
+                status = "400 Bad Request";
+                json!({
+                    "type": "urn:ietf:params:jmap:error:limit", "status": 400,
+                    "limit": "maxConcurrentRequests"
+                })
+                .to_string()
+            } else if download {
                 downloads.lock().unwrap().push(blob.clone());
                 let original = self.originals.lock().unwrap().get(&blob).cloned();
                 let listed = self.blobs.iter().find(|(id, _)| *id == blob);
@@ -666,6 +724,8 @@ impl MockJmap {
             };
             let content_type = if download {
                 "message/rfc822"
+            } else if refused {
+                "application/problem+json"
             } else {
                 "application/json"
             };
@@ -675,6 +735,23 @@ impl MockJmap {
                 response
             );
             tokio::time::sleep(hold).await;
+            if request {
+                self.answering.fetch_sub(1, Ordering::SeqCst);
+            }
+            if let Some(whole) = self.slow_downloads.filter(|_| download) {
+                // Its headers come at once.
+                let (headers, content) = http.as_bytes().split_at(http.len() - response.len());
+                if stream.get_mut().write_all(headers).await.is_err() {
+                    return;
+                }
+                for piece in content.chunks(content.len().div_ceil(10)) {
+                    tokio::time::sleep(whole / 10).await;
+                    if stream.get_mut().write_all(piece).await.is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
             // The client may have given up on a slow answer.
             if stream.get_mut().write_all(http.as_bytes()).await.is_err() {
                 return;
@@ -856,6 +933,12 @@ impl MockJmap {
                 if let Some(id) = self.sent_meanwhile {
                     let sent = json!({"mailboxIds": {"sent-remote": true}, "keywords": {}});
                     self.places.lock().unwrap().insert(id.to_owned(), sent);
+                }
+                if let Some(id) = self.replaced_meanwhile {
+                    let sent = json!({"mailboxIds": {"sent-remote": true}, "keywords": {}});
+                    let mut places = self.places.lock().unwrap();
+                    places.insert("E1".to_owned(), Value::Null);
+                    places.insert(id.to_owned(), sent);
                 }
                 let state = self.mail_state();
                 if args["ifInState"]
@@ -3599,6 +3682,199 @@ async fn interrupted_full_sync_resumes_where_it_stopped() {
     mock.task.abort();
 }
 
+/// A pass that runs while the user makes the mail history longer ends with
+/// the history that it started with. The next pass gets the older mail.
+#[tokio::test]
+async fn a_history_changed_during_a_pass_is_synced_by_the_next_one() {
+    let now = chrono::Utc::now();
+    for full in [true, false] {
+        let (_dir, ctx, mut config) = fixture().await;
+        let mock = MockJmap {
+            emails: vec![
+                received(email("recent", "t1"), now - chrono::Duration::days(1)),
+                received(email("old", "t2"), now - chrono::Duration::days(60)),
+            ],
+            changes: Some(json!({"created": ["recent"], "updated": [], "destroyed": []})),
+            ..MockJmap::default()
+        }
+        .start()
+        .await;
+        if !full {
+            ctx.db
+                .write(|conn| {
+                    conn.execute(
+                        "INSERT INTO jmap_sync_state (account_id, email_state)
+                         VALUES (1, 'state-0')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        // The pass has the shorter history, and the store has the longer one
+        // before the pass ends.
+        config.settings.mail_history = MailHistory::OneMonth;
+        if full {
+            run_sync(&ctx, &config, &mock.connected).await.unwrap();
+        } else {
+            // The change comes after the pass read its state.
+            let (ids, destroyed, state) = changes(&mock.connected, "state-0".into()).await.unwrap();
+            change_history(&ctx, MailHistory::All).await;
+            finish_email_sync(
+                &ctx,
+                &config,
+                (ids.into_iter().collect(), ctx.jmap_sends.so_far()),
+                destroyed,
+                state,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(saved_email_state(&ctx, 1).await.unwrap(), None, "{full}");
+        let before = mock.calls("Email/get").len();
+
+        config.settings.mail_history = MailHistory::All;
+        run_sync(&ctx, &config, &mock.connected).await.unwrap();
+        assert_eq!(stored_mail(&ctx).await, ["old", "recent"], "{full}");
+        assert!(saved_email_state(&ctx, 1).await.unwrap().is_some());
+        if full {
+            // What the pass stored isn't fetched again.
+            let fetched = mock.calls("Email/get").split_off(before);
+            assert_eq!(
+                fetched.iter().map(listed_ids).collect::<Vec<_>>(),
+                [vec!["old"]]
+            );
+        }
+        mock.task.abort();
+    }
+}
+
+/// A worker whose copy of the settings is older than the store syncs with the
+/// stored mail history. Its first pass then gets the older mail and stores the
+/// Email state, and the next one reads only the changes.
+#[tokio::test]
+async fn a_worker_syncs_with_the_stored_mail_history() {
+    let now = chrono::Utc::now();
+    let (_dir, ctx, mut config) = fixture().await;
+    let mock = MockJmap {
+        emails: vec![
+            received(email("recent", "t1"), now - chrono::Duration::days(1)),
+            received(email("old", "t2"), now - chrono::Duration::days(60)),
+        ],
+        mailboxes: vec![json!({"id": "inbox-remote", "name": "Inbox", "role": "inbox"})],
+        changes: Some(json!({"created": [], "updated": [], "destroyed": []})),
+        max_objects_in_get: 10,
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    credentials::store_async(
+        ctx.credentials.clone(),
+        config.id,
+        Slot::Password,
+        "example-password".into(),
+    )
+    .await
+    .unwrap();
+    config.username = "reader@mail.example".into();
+    config.jmap_url = mock.connected.base_url.clone();
+    // Without push, only the checks below start a pass.
+    config.settings.push = false;
+    let stored = config.settings.clone();
+    ctx.db
+        .write(move |conn| repo::accounts::set_settings(conn, 1, &stored))
+        .await
+        .unwrap();
+    // The store has the whole history (see `fixture`).
+    config.settings.mail_history = MailHistory::OneMonth;
+
+    let (commands, rx) = mpsc::channel(4);
+    let (_bodies, body_rx) = mpsc::channel(1);
+    let (_settings, settings_rx) = watch::channel(config.settings.clone());
+    let (_contacts, contacts_rx) = mpsc::channel(1);
+    let workers = spawn(
+        ctx.clone(),
+        config,
+        rx,
+        body_rx,
+        settings_rx,
+        FolderChecks::default(),
+        (contacts_rx, mpsc::channel::<()>(1).1),
+    );
+    for _ in 0..2 {
+        let (complete, done) = oneshot::channel();
+        commands
+            .send(SyncCmd::SyncNow {
+                complete: Some(complete),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("the worker didn't finish its pass")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_mail(&ctx).await, ["old", "recent"]);
+        assert!(saved_email_state(&ctx, 1).await.unwrap().is_some());
+    }
+    assert_eq!(mock.calls("Email/changes").len(), 1);
+    for worker in workers {
+        worker.abort();
+    }
+    mock.task.abort();
+}
+
+/// A full sync that lists mail older than its history, to match what an earlier
+/// server left here, doesn't record that mail as stored. If the history becomes
+/// longer during the pass, the next pass still gets it.
+#[tokio::test]
+async fn older_mail_a_full_sync_skips_stays_wanted_after_a_history_change() {
+    let (_dir, ctx, mut config) = fixture().await;
+    let now = chrono::Utc::now();
+    let ancient = (now - chrono::Duration::days(200)).timestamp_millis();
+    ctx.db
+        .write(move |conn| {
+            let (_, leftover) = crate::db::testutil::seed_message(
+                conn,
+                "sender@mail.example",
+                "Conversation",
+                false,
+            );
+            conn.execute(
+                "UPDATE messages SET message_id='ancient@mail.example', date=?2,
+                   internal_date=?2
+                 WHERE id=?1",
+                params![leftover, ancient],
+            )?;
+            repo::messages::await_relink(conn, 1, None)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mock = MockJmap {
+        emails: vec![
+            received(email("recent", "t1"), now - chrono::Duration::days(1)),
+            received(email("old", "t2"), now - chrono::Duration::days(60)),
+        ],
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    // The pass has the shorter history, and the store has the longer one
+    // before the pass ends. The leftover makes the pass list the older mail.
+    config.settings.mail_history = MailHistory::OneMonth;
+    run_sync(&ctx, &config, &mock.connected).await.unwrap();
+    assert_eq!(stored_mail(&ctx).await, ["recent"]);
+    assert_eq!(saved_email_state(&ctx, 1).await.unwrap(), None);
+
+    config.settings.mail_history = MailHistory::All;
+    run_sync(&ctx, &config, &mock.connected).await.unwrap();
+    assert_eq!(stored_mail(&ctx).await, ["old", "recent"]);
+    mock.task.abort();
+}
+
 fn received(email: Value, at: chrono::DateTime<chrono::Utc>) -> Value {
     let mut email = email;
     email["receivedAt"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
@@ -3608,6 +3884,7 @@ fn received(email: Value, at: chrono::DateTime<chrono::Utc>) -> Value {
 #[tokio::test]
 async fn full_sync_after_a_server_change_keeps_only_mail_on_the_new_server() {
     let (_dir, ctx, mut config) = fixture().await;
+    change_history(&ctx, MailHistory::OneMonth).await;
     config.settings.mail_history = MailHistory::OneMonth;
     let now = chrono::Utc::now();
     let day = chrono::Duration::days(1);
@@ -4231,6 +4508,12 @@ fn waiting() -> Value {
 /// to Alice that is the server's Email `E1`.
 async fn with_draft(server: MockJmap) -> (tempfile::TempDir, SyncCtx, AccountConfig, Mock, i64) {
     let (dir, ctx, config) = fixture().await;
+    let (mock, draft) = add_draft(server, &ctx, &config).await;
+    (dir, ctx, config, mock, draft)
+}
+
+/// Starts the `server` of [`with_draft`] for the account, and adds the draft.
+async fn add_draft(server: MockJmap, ctx: &SyncCtx, config: &AccountConfig) -> (Mock, i64) {
     let mock = MockJmap {
         mailboxes: vec![
             mailbox("inbox-remote", "Inbox", Some("inbox")),
@@ -4243,10 +4526,10 @@ async fn with_draft(server: MockJmap) -> (tempfile::TempDir, SyncCtx, AccountCon
     }
     .start()
     .await;
-    persist_session(&ctx, config.id, &mock.connected)
+    persist_session(ctx, config.id, &mock.connected)
         .await
         .unwrap();
-    sync_mailboxes(&ctx, config.id, &mock.connected)
+    sync_mailboxes(ctx, config.id, &mock.connected)
         .await
         .unwrap();
     let draft = ctx
@@ -4272,7 +4555,7 @@ async fn with_draft(server: MockJmap) -> (tempfile::TempDir, SyncCtx, AccountCon
         })
         .await
         .unwrap();
-    (dir, ctx, config, mock, draft)
+    (mock, draft)
 }
 
 async fn scheduled_on_server(ctx: &SyncCtx, draft: i64, send_at: i64) -> i64 {
@@ -4972,6 +5255,182 @@ async fn a_send_the_server_filed_in_sent_is_sent() {
         .find(|identity| identity.email == "reader@mail.example")
         .unwrap();
     assert_eq!(reader.delivery_status, SenderDeliveryStatus::Confirmed);
+}
+
+/// The upload of a large message can outlast this device's claim on a
+/// shared send. It doesn't go out then, as another device may send it
+/// (#1701).
+#[tokio::test]
+async fn issue_1701_a_send_whose_claim_ran_out_during_its_upload_stays() {
+    for held in [true, false] {
+        let (_dir, ctx, config, mock, draft) = with_draft(MockJmap::default()).await;
+        reader_identity(&ctx, &config).await;
+        let send = send_of(&ctx, draft, json!({"jmapPreparedEmailId": "E1"})).await;
+        ctx.db
+            .write(move |conn| {
+                let claimed = Some(now_ms() + 600_000);
+                let shared =
+                    repo::synced_sends::create(conn, 1, "plans@mail.example", 1, "aa", send, 1)?;
+                repo::synced_sends::set_may_send_until(conn, &shared, claimed)?;
+                if !held {
+                    // The claim ends once the send is under way.
+                    conn.execute_batch(
+                        "CREATE TEMP TRIGGER claim_ends AFTER UPDATE OF state ON pending_actions
+                         WHEN NEW.state = 'inflight'
+                         BEGIN UPDATE synced_sends SET may_send_until = 1; END",
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        execute_actions(&ctx, &config, &mock.connected)
+            .await
+            .unwrap();
+        let sent = mock.calls("EmailSubmission/set").len();
+        assert_eq!(sent, usize::from(held));
+        let (state, ..) = action(&ctx, send).await;
+        assert_eq!(state, if held { "done" } else { "pending" });
+        mock.task.abort();
+    }
+}
+
+/// An attachment nobody waits for anymore doesn't hold up what is opened
+/// next (#1701).
+#[tokio::test]
+async fn issue_1701_an_attachment_nobody_waits_for_makes_way() {
+    use crate::sync::body_failures::testing;
+    let mut fixture = testing::refused("jmap", true).await;
+    // A server that takes the connection and never answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture.config.jmap_url = format!("http://{}/", listener.local_addr().unwrap());
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    fixture
+        .ctx
+        .db
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO attachments (id, message_id, jmap_blob_id) VALUES (7, ?1, 'B7')",
+                [testing::MESSAGE],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (tx, requests) = tokio::sync::mpsc::channel(1);
+    let (complete, waiting) = tokio::sync::oneshot::channel();
+    tx.try_send(PriorityFetchCmd::Attachment {
+        attachment_id: 7,
+        complete,
+    })
+    .unwrap();
+    drop(tx);
+    let worker = tokio::spawn(body_actor(
+        fixture.ctx.clone(),
+        fixture.config.clone(),
+        requests,
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!worker.is_finished());
+    drop(waiting);
+    tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("the worker waits for an attachment nobody wants")
+        .unwrap();
+    silent.abort();
+}
+
+/// A file that comes ahead of time ends after the account's server timeout,
+/// though its data still comes. A message opened meanwhile comes then (#1701).
+#[tokio::test]
+async fn issue_1701_a_slow_file_ahead_of_time_makes_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = Arc::new(DevelopmentFileCredentialStore::new(
+        dir.path().join("credentials.json"),
+    ));
+    let paths = Paths::for_tests(dir.path());
+    let core = crate::Core::start_mail_ui_with_credentials(paths, credentials)
+        .await
+        .unwrap();
+    let ctx = core.sync_ctx();
+    let mock = MockJmap {
+        slow_downloads: Some(Duration::from_secs(4)),
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    let (message, file) = ctx
+        .db
+        .write(|conn| {
+            crate::db::testutil::seed_account(conn);
+            conn.execute(
+                "UPDATE accounts SET mail_protocol = 'jmap', settings_json =
+                   json_set(settings_json, '$.connection.serverTimeoutSecs', 1)",
+                [],
+            )?;
+            let (_, message) =
+                crate::db::testutil::seed_message(conn, "sender@mail.example", "Plans", false);
+            repo::messages::set_jmap_remote(conn, message, "E1", Some("blob-E1"))?;
+            conn.execute(
+                "UPDATE messages SET body_state = 'none' WHERE id = ?1",
+                [message],
+            )?;
+            conn.execute(
+                "INSERT INTO attachments (message_id, filename, size, jmap_blob_id)
+                 VALUES (?1, 'plans.pdf', 10, 'file')",
+                [message],
+            )?;
+            Ok((message, conn.last_insert_rowid()))
+        })
+        .await
+        .unwrap();
+    persist_session(&ctx, 1, &mock.connected).await.unwrap();
+    credentials::store_async(
+        ctx.credentials.clone(),
+        1,
+        Slot::Password,
+        "example-password".into(),
+    )
+    .await
+    .unwrap();
+    let config = ctx
+        .db
+        .read(|conn| Ok(repo::accounts::get_config(conn, 1)?.unwrap()))
+        .await
+        .unwrap();
+    let limit = Duration::from_secs(1);
+    assert_eq!(config.settings.connection.server_timeout(), limit);
+    let (requests, rx) = mpsc::channel(4);
+    let worker = tokio::spawn(body_actor(ctx.clone(), config, rx));
+    core.handles.write().await.insert(
+        1,
+        crate::sync::engine::AccountHandle::for_test_bodies(1, requests.clone(), worker),
+    );
+
+    let open = async {
+        while mock.downloads.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        requests.try_send(PriorityFetchCmd::Body(message)).unwrap();
+    };
+    let (ahead, ()) = tokio::join!(core.attachment_ahead(file, 1), open);
+    let error = ahead.expect_err("the file kept its place").to_string();
+    assert!(error.contains("ahead of time"), "{error}");
+    let opened = async {
+        while message_with(&ctx, "E1").await.body_state != "cached" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), opened)
+        .await
+        .expect("the message didn't open");
+    assert_eq!(*mock.downloads.lock().unwrap(), ["file", "blob-E1"]);
+    mock.task.abort();
 }
 
 /// A message sent leaves Drafts for Sent and is no longer a draft, on the
@@ -6099,6 +6558,52 @@ async fn an_invitation_downloads_its_calendar() {
     mock.task.abort();
 }
 
+/// What comes ahead of time ends after its limit, as the account's sync
+/// waits for it. Opened, the same message comes for as long as its data does
+/// (#1701).
+#[tokio::test]
+async fn issue_1701_a_slow_message_ahead_of_time_makes_way() {
+    let (_dir, ctx, config) = fixture().await;
+    let mut long = with_bodies(email("email-a", "thread-a"), "A long text", None);
+    long["bodyValues"]["10"]["isTruncated"] = json!(true);
+    let mut invitation = with_bodies(email("email-b", "thread-b"), "Join us", None);
+    invitation["attachments"] = json!([{
+        "partId": "3", "blobId": "calendar-b", "size": INVITATION.len(),
+        "type": "text/calendar", "name": "invite.ics"
+    }]);
+    let mut mock = MockJmap {
+        emails: vec![long, invitation],
+        blobs: vec![("calendar-b", INVITATION)],
+        max_objects_in_get: 500,
+        // The connection waits for one.
+        slow_downloads: Some(Duration::from_secs(2)),
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    run_sync(&ctx, &config, &mock.connected).await.unwrap();
+    mock.connected.timeout = Duration::from_secs(1);
+    assert!(download_once(&ctx, &config, &mock.connected).await);
+    let mut asked = mock.downloads.lock().unwrap().clone();
+    asked.sort_unstable();
+    assert_eq!(asked, ["blob-email-a", "calendar-b"]);
+    for remote_id in ["email-a", "email-b"] {
+        let message = message_with(&ctx, remote_id).await;
+        assert_eq!(message.body_state, "none", "{remote_id}");
+    }
+    // They wait, and don't come ahead of time again.
+    assert!(!download_once(&ctx, &config, &mock.connected).await);
+
+    let message_id = message_with(&ctx, "email-a").await.id;
+    let mut session = Some(mock.connected);
+    fetch_body(&ctx, &config, &mut session, message_id)
+        .await
+        .unwrap();
+    let message = message_with(&ctx, "email-a").await;
+    assert_eq!(message.body_state, "cached");
+    mock.task.abort();
+}
+
 const TICKET: &str = concat!(
     "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Tickets//EN\r\n",
     "BEGIN:VEVENT\r\nUID:ticket@tickets.example\r\nDTSTAMP:20261008T120000Z\r\n",
@@ -6446,6 +6951,70 @@ async fn new_mail_only_in_a_left_out_folder_waits_until_it_is_opened() {
         queried.last().unwrap()["filter"],
         json!({"inMailbox": "lists-remote"})
     );
+    mock.task.abort();
+}
+
+/// A folder synced again gets the mail that it missed, also from a worker
+/// that starts after the change, and after a pass that failed.
+#[tokio::test]
+async fn a_folder_synced_again_catches_up_after_a_restart() {
+    let (_dir, ctx, mut config) = fixture().await;
+    leave_out_lists(&ctx, &mut config).await;
+    ctx.db
+        .write(|conn| {
+            conn.execute_batch(
+                "INSERT INTO jmap_sync_state (account_id, email_state) VALUES (1, 'state-0');
+                 UPDATE folders SET backfill_done = 1;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let fail = Arc::new(AtomicBool::new(true));
+    let mock = MockJmap {
+        emails: vec![in_mailboxes(email("only-lists", "t1"), &["lists-remote"])],
+        changes: Some(json!({"created": [], "updated": [], "destroyed": []})),
+        fail_on: Some(("only-lists", fail.clone())),
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    // Each pass starts with no folder in memory, as a new worker does.
+    let pass = async |config: &AccountConfig| {
+        run_sync(&ctx, config, &mock.connected).await?;
+        check_folders(&ctx, config, &mock.connected, &FolderChecks::default()).await
+    };
+    // Left out, the folder isn't asked for.
+    pass(&config).await.unwrap();
+    assert!(mock.calls("Email/query").is_empty());
+
+    config.settings.unsynced_folders.clear();
+    // Its one message is unread, and only on the server so far.
+    let only_there = async || {
+        ctx.db
+            .read(|conn| repo::folders::server_only_unseen(conn, &[10]))
+            .await
+            .unwrap()
+    };
+    ctx.db
+        .write(|conn| {
+            repo::folders::reopen_backfill(conn, 10)?;
+            repo::folders::set_server_unseen(conn, 10, 1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(only_there().await, Some(1));
+    assert!(pass(&config).await.is_err());
+    assert!(stored_mail(&ctx).await.is_empty());
+    fail.store(false, Ordering::SeqCst);
+    pass(&config).await.unwrap();
+    assert_eq!(stored_mail(&ctx).await, ["only-lists"]);
+    assert_eq!(only_there().await, Some(0));
+
+    // It caught up, so the next pass only follows the changes.
+    let queries = mock.calls("Email/query").len();
+    pass(&config).await.unwrap();
+    assert_eq!(mock.calls("Email/query").len(), queries);
     mock.task.abort();
 }
 
@@ -8850,6 +9419,7 @@ async fn a_long_queue_goes_out_without_waiting_for_another_check() {
         .unwrap();
     config.settings.mail_history = MailHistory::All;
     config.settings.check_interval = crate::models::CheckInterval::Manual;
+    crate::db::testutil::store_settings(&ctx.db, &config).await;
 
     let (commands, rx) = mpsc::channel(4);
     let (_contacts, contacts_rx) = mpsc::channel(1);
@@ -8866,10 +9436,13 @@ async fn a_long_queue_goes_out_without_waiting_for_another_check() {
         rx,
         settings,
         FolderChecks::default(),
-        ContactRequests {
-            rx: contacts_rx,
-            waiting: Vec::new(),
-        },
+        (
+            ContactRequests {
+                rx: contacts_rx,
+                waiting: Vec::new(),
+            },
+            mpsc::channel::<()>(1).1,
+        ),
     ));
     first_pass.await.unwrap().unwrap();
 
@@ -8924,6 +9497,8 @@ async fn a_jmap_account_is_back_soon_after_its_server() {
     .unwrap();
     config.jmap_url = format!("http://127.0.0.1:{}", server.port);
     config.settings.push = false;
+    crate::db::testutil::store_settings(&ctx.db, &config).await;
+    let account_id = config.id;
     let (commands, rx) = mpsc::channel(8);
     let (_contacts, contacts_rx) = mpsc::channel(1);
     let (_settings, settings) = watch::channel(config.settings.clone());
@@ -8933,13 +9508,18 @@ async fn a_jmap_account_is_back_soon_after_its_server() {
         rx,
         settings,
         FolderChecks::default(),
-        ContactRequests {
-            rx: contacts_rx,
-            waiting: Vec::new(),
-        },
+        (
+            ContactRequests {
+                rx: contacts_rx,
+                waiting: Vec::new(),
+            },
+            mpsc::channel::<()>(1).1,
+        ),
     ));
     server
-        .passes(&ctx.db, || commands.try_send(SyncCmd::RunActions).unwrap())
+        .passes(&ctx, account_id, || {
+            commands.try_send(SyncCmd::RunActions).unwrap()
+        })
         .await;
     worker.abort();
 }
@@ -8958,6 +9538,7 @@ async fn a_jmap_account_tries_once_the_network_is_back() {
     .unwrap();
     config.jmap_url = format!("http://127.0.0.1:{}", server.port);
     config.settings.push = false;
+    crate::db::testutil::store_settings(&ctx.db, &config).await;
     let (commands, rx) = mpsc::channel(8);
     let (_contacts, contacts_rx) = mpsc::channel(1);
     let (_settings, settings) = watch::channel(config.settings.clone());
@@ -8967,10 +9548,13 @@ async fn a_jmap_account_tries_once_the_network_is_back() {
         rx,
         settings,
         FolderChecks::default(),
-        ContactRequests {
-            rx: contacts_rx,
-            waiting: Vec::new(),
-        },
+        (
+            ContactRequests {
+                rx: contacts_rx,
+                waiting: Vec::new(),
+            },
+            mpsc::channel::<()>(1).1,
+        ),
     ));
     server
         .is_tried_once_the_network_is_back(&ctx.db, || {
@@ -9575,8 +10159,10 @@ async fn calendars_switched_from_caldav_keep_their_events() {
                     shows,
                 )
             };
-            let work = calendar(&mine, "/dav/work/", "Work", Some("#112233"), true)?;
-            let home = calendar(&mine, "/dav/home/", "Home", None, false)?;
+            let work = calendar(&mine, "/dav/work/", "Work", None, true)?;
+            repo::caldav::set_calendar_color(conn, work, "#112233", true)?;
+            // What the CalDAV server says of a color isn't the user's.
+            let home = calendar(&mine, "/dav/home/", "Home", Some("#445566"), false)?;
             let shared = calendar(&team, "/dav/team/", "Team", None, true)?;
             repo::caldav::set_default_calendar(conn, 1, home)?;
             let standup = caldav_event(conn, work, "e1@calendar.example", "Standup");
@@ -12223,11 +12809,11 @@ async fn jmap_calendar_changes_go_to_the_server_and_events_follow() {
     // A change the server refuses says why, and changes nothing here.
     calendars.lock().unwrap().refuse_calendars =
         Some(json!({"type": "forbidden", "description": "Not yours to change"}));
-    let recolor = Recolor {
+    let rename = Rename {
         id: "personal".into(),
-        color: "#26a269".into(),
+        name: "Mine".into(),
     };
-    let error = change_calendars(&ctx, &mock, recolor).await.unwrap_err();
+    let error = change_calendars(&ctx, &mock, rename).await.unwrap_err();
     assert!(error.to_string().contains("Not yours to change"), "{error}");
     // Settings tells a refusal apart, to say it plainly.
     assert!(matches!(error, CoreError::JmapRefused(_)), "{error:?}");
@@ -12235,6 +12821,34 @@ async fn jmap_calendar_changes_go_to_the_server_and_events_follow() {
         calendars_here(&ctx, connection).await,
         [here("Clients", None, false), here("Personal", None, true)]
     );
+    // But a color stays on this device, and the server's no longer replaces
+    // it. One of a calendar that isn't here has nowhere to stay.
+    let recolor = |id: &str| Recolor {
+        id: id.into(),
+        color: "#26a269".into(),
+    };
+    let (changed, listed) = change_calendars(&ctx, &mock, recolor("personal"))
+        .await
+        .unwrap();
+    assert!(changed);
+    let kept = [
+        here("Clients", None, false),
+        here("Personal", Some("#26a269"), true),
+    ];
+    assert_eq!(calendars_here(&ctx, connection).await, kept);
+    assert_eq!(
+        calendar_named(&listed, "Personal").color.as_deref(),
+        Some("#26a269")
+    );
+    let mut personal = own_calendar("personal", "Personal", 1);
+    personal["color"] = json!("#e87924");
+    calendars.lock().unwrap().put_calendar(personal);
+    sync().await;
+    assert_eq!(calendars_here(&ctx, connection).await, kept);
+    let error = change_calendars(&ctx, &mock, recolor("elsewhere"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Not yours to change"), "{error}");
     calendars.lock().unwrap().refuse_calendars = Some(json!({"type": "forbidden"}));
     let create = Create {
         name: "More".into(),
@@ -12262,8 +12876,8 @@ async fn jmap_calendar_changes_go_to_the_server_and_events_follow() {
 }
 
 /// The color and the default the user chose for a calendar on another
-/// device show here too. A color of this device's own, such as one a
-/// switch from CalDAV kept, stays while the server's doesn't change.
+/// device show here too. A color that this device alone has, such as one a
+/// switch from CalDAV kept, stays.
 #[tokio::test]
 async fn jmap_calendar_colors_and_defaults_chosen_elsewhere_follow() {
     let (_dir, ctx, _config) = fixture().await;
@@ -12289,7 +12903,7 @@ async fn jmap_calendar_colors_and_defaults_chosen_elsewhere_follow() {
                 .into_iter()
                 .find(|calendar| calendar.url == "personal")
                 .unwrap();
-            repo::caldav::set_calendar_color(conn, personal.id, Some("#e87924"))
+            repo::caldav::set_calendar_color(conn, personal.id, "#e87924", true)
         })
         .await
         .unwrap();
@@ -12297,6 +12911,7 @@ async fn jmap_calendar_colors_and_defaults_chosen_elsewhere_follow() {
         let mut server = calendars.lock().unwrap();
         let mut personal = own_calendar("personal", "Mine", 1);
         personal["isDefault"] = json!(false);
+        personal["color"] = json!("#8b5cf6");
         server.put_calendar(personal);
         team["isDefault"] = json!(true);
         team["color"] = json!("#26A269");
@@ -12346,6 +12961,8 @@ mod mail_live_tests;
 mod mute_tests;
 #[path = "rights_tests.rs"]
 mod rights_tests;
+#[path = "sends_tests.rs"]
+mod sends_tests;
 #[path = "shared_mailbox_tests.rs"]
 mod shared_mailbox_tests;
 #[path = "shares_tests.rs"]

@@ -826,6 +826,42 @@ async fn deleting_permanently_keeps_mail_that_is_elsewhere_too() {
     mock.task.abort();
 }
 
+/// A conversation is deleted from Trash, so what it has in Spam alone stays
+/// (#1793). A message that is named goes from there too, as when Spam empties
+/// itself of old mail.
+#[tokio::test]
+async fn deleting_a_conversation_for_good_leaves_its_mail_in_spam() {
+    let mail: [(&str, &[&str], &[&str]); 6] = [
+        ("trash", &[TRASH], &[]),
+        ("trash-and-spam", &[SPAM, TRASH], &[]),
+        ("trash-and-project", &[PROJECT, TRASH], &[PROJECT]),
+        ("spam", &[SPAM], &[SPAM]),
+        ("spam-and-project", &[PROJECT, SPAM], &[PROJECT, SPAM]),
+        ("inbox", &[INBOX], &[INBOX]),
+    ];
+    let before = mail.map(|(id, mailboxes, _)| (id, mailboxes));
+    let (_dir, ctx, config, mock) = filed(MockJmap::default(), &before).await;
+    let queued = ctx.db.write(|conn| {
+        let thread: i64 =
+            conn.query_row("SELECT MIN(thread_id) FROM messages", [], |row| row.get(0))?;
+        conn.execute("UPDATE messages SET thread_id = ?1", [thread])?;
+        let delete = ActionKind::DeletePermanently;
+        crate::apply_thread_action(conn, thread, None, delete, None)
+    });
+    assert_eq!(queued.await.unwrap().actions.len(), 3);
+    run_due(&ctx, &config, &mock).await;
+    for (id, _, after) in mail {
+        assert_eq!(there(&mock, id), after, "{id}, on the server");
+        assert_eq!(here(&ctx, id).await, after, "{id}");
+    }
+
+    let nowhere = (None, None);
+    act(&ctx, "spam", ActionKind::DeletePermanently, nowhere).await;
+    run_due(&ctx, &config, &mock).await;
+    assert!(there(&mock, "spam").is_empty());
+    mock.task.abort();
+}
+
 /// Random numbers, the same in every run, from Knuth's linear congruential
 /// generator.
 struct Dice(u64);
@@ -1063,6 +1099,51 @@ async fn archiving_by_month_makes_the_mailbox_on_the_server() {
     assert_eq!(here(&ctx, "mail").await, [INBOX, PROJECT]);
 }
 
+/// Mail is archived into a mailbox that this device left out of its sync.
+/// Another device filed mail there, which the worker heard of at the time.
+/// That mail comes with the next pass.
+#[tokio::test]
+async fn archiving_into_a_mailbox_left_out_gets_the_mail_it_missed() {
+    const MONTH: &str = "month-remote";
+    let mail: [(&str, &[&str]); 2] = [("mail", &[INBOX]), ("missed", &[PROJECT])];
+    let server = MockJmap::default();
+    let made = server.made_mailboxes.clone();
+    let (_dir, ctx, config, mock) = filed(server, &mail).await;
+    let mut year = mailbox("year-remote", "2026", None);
+    year["parentId"] = json!(ARCHIVE);
+    let mut month = mailbox(MONTH, "2026-06", None);
+    month["parentId"] = json!("year-remote");
+    made.lock().unwrap().extend([year, month]);
+    let there_only = in_mailboxes(json!({}), &[MONTH])["mailboxIds"].clone();
+    mock.places.lock().unwrap().get_mut("missed").unwrap()["mailboxIds"] = there_only;
+    by_month(&ctx).await;
+    let left_out = async || {
+        let config = ctx.db.read(|conn| repo::accounts::get_config(conn, 1));
+        config.await.unwrap().unwrap().settings.unsynced_folders
+    };
+    let mut leaving = config.clone();
+    leaving.settings = ctx
+        .db
+        .read(|conn| repo::accounts::get_config(conn, 1))
+        .await
+        .unwrap()
+        .unwrap()
+        .settings;
+    let path = "Archive / 2026 / 2026-06".to_owned();
+    leaving.settings.unsynced_folders.insert(path);
+    crate::db::testutil::store_settings(&ctx.db, &leaving).await;
+
+    act(&ctx, "mail", ActionKind::Archive, (None, None)).await;
+    run_due(&ctx, &config, &mock).await;
+    assert_eq!(here(&ctx, "mail").await, [MONTH]);
+    assert!(left_out().await.is_empty());
+    check_folders(&ctx, &config, &mock.connected, &FolderChecks::default())
+        .await
+        .unwrap();
+    assert_eq!(here(&ctx, "missed").await, [MONTH]);
+    mock.task.abort();
+}
+
 #[tokio::test]
 async fn a_mailbox_by_month_the_server_refuses_leaves_the_mail_in_the_archive() {
     let server = MockJmap {
@@ -1116,7 +1197,7 @@ async fn mailboxes_by_month_are_made_over_several_turns() {
     }
     let over = Instant::now();
     for (more, home) in [(true, INBOX), (false, "made-2026-05")] {
-        let turn = execute_actions_until(&ctx, &config, &mock.connected, over);
+        let turn = execute_changes(&ctx, &config, &mock.connected, over);
         assert_eq!(turn.await.unwrap(), more);
         assert_eq!(there(&mock, "june"), ["made-2026-06"]);
         assert_eq!(there(&mock, "may"), [home]);
@@ -1135,7 +1216,7 @@ async fn mail_put_off_does_not_hold_up_another_month() {
     let june = act(&ctx, "june", ActionKind::Archive, (None, None)).await;
     retry_at(&ctx, june, now_ms() + 3_600_000).await;
     act(&ctx, "may", ActionKind::Archive, (None, None)).await;
-    let turn = execute_actions_until(&ctx, &config, &mock.connected, Instant::now());
+    let turn = execute_changes(&ctx, &config, &mock.connected, Instant::now());
     assert!(!turn.await.unwrap());
     assert_eq!(there(&mock, "may"), ["made-2026-05"]);
     assert_eq!(there(&mock, "june"), [INBOX]);

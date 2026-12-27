@@ -11,8 +11,8 @@
 
 use super::body_failures::{self, BodyFailure};
 use super::engine::{
-    PriorityFetchCmd, RestoreRequest, SyncCmd, SyncCtx, caught_up, check_interval, set_state,
-    set_state_error, set_throttled, wait_for_turn,
+    PriorityFetchCmd, RestoreRequest, SyncCmd, SyncCtx, caught_up, check_interval,
+    current_settings, set_state, set_state_error, set_throttled, wait_for_turn,
 };
 use super::ingest::{self, Delivery, Importer};
 use super::pacing::{self, Pause, Wait};
@@ -53,7 +53,7 @@ const UNEXPLAINED_RETRY: Duration = Duration::from_secs(60);
 /// with each refusal up to a day.
 const REFUSED_RETRY_MS: i64 = 15 * 60 * 1000;
 const MAX_REFUSED_RETRY_MS: i64 = 24 * 60 * 60 * 1000;
-const MISSING_ORIGINAL: &str = "the original of this message is missing from this device, and the mail server no longer has it";
+pub(crate) const MISSING_ORIGINAL: &str = "the original of this message is missing from this device, and the mail server no longer has it";
 
 /// Everything a POP3 account worker listens to.
 pub(crate) struct Inputs {
@@ -85,6 +85,10 @@ pub(crate) async fn run(ctx: SyncCtx, mut config: AccountConfig, mut inputs: Inp
         }
         if next_sync.is_some_and(|at| at <= Instant::now()) {
             let started = now_ms();
+            // A change of the settings also asks for a check, which the wait
+            // below can take first. The session must not use the old ones: a
+            // server can make the next session wait (LOGIN-DELAY).
+            config.settings = current_settings(&ctx, account_id, &mut inputs.settings).await;
             // The next check as the account's settings say, varied a little
             // so accounts don't check together.
             let interval = check_interval(&ctx.db, &config.settings).await;
@@ -94,11 +98,14 @@ pub(crate) async fn run(ctx: SyncCtx, mut config: AccountConfig, mut inputs: Inp
                     retry.reset();
                     refused = false;
                     unexplained_refusal = false;
+                    // The window shows both once the account rests.
+                    if matches!(synced, Synced::Complete) {
+                        caught_up(&ctx, account_id, started).await;
+                    }
                     set_state(&ctx, account_id, "idle").await;
                     ctx.bus.emit(CoreEvent::NetworkState { online: true });
                     match synced {
                         Synced::Complete => {
-                            caught_up(&ctx, account_id, started).await;
                             finish(&mut waiters, Ok(()));
                             next_check()
                         }
