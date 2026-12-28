@@ -13232,6 +13232,59 @@ async fn a_jmap_server_whose_answer_is_outdated_is_not_left_to_tell_the_guests()
     let queued: Value = serde_json::from_str(&queued).unwrap();
     assert_eq!(queued.get("schedule"), None, "{queued}");
 
+    // A change to the whole series made from that occurrence, whose own
+    // change still waits to go up: this app tells of it, and of the
+    // occurrence the copy keeps moved, the server of neither.
+    core.update_event(UpdateEventArgs {
+        event_id: weekly.id,
+        summary: "Weekly".into(),
+        description: None,
+        location: None,
+        join_url: None,
+        starts_at: second + 90 * 60 * 1_000,
+        ends_at: Some(second + 150 * 60 * 1_000),
+        all_day: false,
+        attendees: vec![crate::models::Address {
+            name: None,
+            email: "guest@example.com".into(),
+        }],
+        notify: true,
+        occurrence: Some(second),
+        series: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(mailed_by(&core).await, 3, "this app tells of the series");
+    assert!(
+        !server_schedules(weekly.id).await,
+        "the server is asked not to"
+    );
+    let occurrences = core
+        .calendar_db
+        .read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT payload FROM pending_actions WHERE kind = ?1")?;
+            let payloads = statement
+                .query_map([crate::caldav::task::OCCURRENCE_KIND], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(payloads)
+        })
+        .await
+        .unwrap();
+    assert!(occurrences.len() > 1, "{occurrences:?}");
+    for queued in &occurrences {
+        let queued: Value = serde_json::from_str(queued).unwrap();
+        assert_eq!(queued.get("schedule"), None, "{queued}");
+    }
+    let series_starts_at = core
+        .calendar_db
+        .read(move |conn| Ok(repo::calendar::get(conn, weekly_id)?.unwrap()))
+        .await
+        .unwrap()
+        .starts_at;
+
     // An account that only receives mail can't tell the guests, so the
     // meeting isn't changed for them to hear of it from no one.
     core.db
@@ -13276,7 +13329,7 @@ async fn a_jmap_server_whose_answer_is_outdated_is_not_left_to_tell_the_guests()
         .await
         .unwrap();
     assert_eq!(
-        kept.starts_at, weekly.starts_at,
+        kept.starts_at, series_starts_at,
         "the meeting stays as it was"
     );
     mock.task.abort();

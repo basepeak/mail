@@ -13769,9 +13769,16 @@ impl Core {
         };
 
         let answering = Answering::of(&account, &identities, &ev.attendees, scheduling.as_ref());
+        // An account that can't mail leaves the organizer to its server by
+        // the answer it has, outdated or not: no one else could tell them.
+        let route_by = if config.sends_mail() {
+            to_send_by
+        } else {
+            scheduling.clone()
+        };
         let route = AnswerRoute::of(
             held_by.as_ref(),
-            to_send_by.as_ref(),
+            route_by.as_ref(),
             invitation
                 .as_deref()
                 .is_some_and(calendar::client_schedules),
@@ -14886,14 +14893,17 @@ impl Core {
             let account_id = ev.account_id;
             self.calendar_db
                 .write(move |conn| {
-                    repo::calendar::mark_deleted(conn, event_id)?;
+                    let tx = conn.transaction()?;
+                    repo::calendar::mark_deleted(&tx, event_id)?;
                     Self::queue_decided_cal_push(
-                        conn,
+                        &tx,
                         event_id,
                         account_id,
                         "cal_delete",
                         server_tells,
-                    )
+                    )?;
+                    tx.commit()?;
+                    Ok(())
                 })
                 .await?;
             self.nudge_cal(Some(account_id)).await;
@@ -32617,6 +32627,47 @@ mod invitation_tests {
             queued[0].1.get("schedule"),
             None,
             "the server is asked not to"
+        );
+    }
+
+    /// An account that can't mail leaves the answer to the organizer to the
+    /// JMAP server that said it schedules for the guest, even when that
+    /// answer is known to be outdated: no one else could tell them.
+    #[tokio::test]
+    async fn an_account_that_cant_mail_leaves_the_organizer_to_its_server() {
+        let (core, _temp, id) = invited().await;
+        let event = invitations(&core, id).await[0].id;
+        held_by(&core, event, CalendarConnectionKind::Jmap).await;
+        core.db
+            .write(|conn| {
+                conn.execute("UPDATE accounts SET smtp_host = '' WHERE id = 1", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        core.calendar_db
+            .write(|conn| {
+                conn.execute(
+                    "UPDATE calendar_connections
+                     SET auto_schedule = 1, schedule_addresses = '[\"me@test.dev\"]',
+                         schedule_checked_at = 0
+                     WHERE id = 5",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        core.rsvp_event(answer(event, "accepted", None))
+            .await
+            .unwrap();
+        assert_eq!(drafts(&core).await, 0, "this app can't tell the organizer");
+        let queued = queued_answers(&core).await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0].1.get("schedule"),
+            Some(&serde_json::Value::Bool(true)),
+            "the server is asked to"
         );
     }
 
