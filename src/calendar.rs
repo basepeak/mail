@@ -1576,6 +1576,7 @@ mod tests {
             connection_id: id,
             plain_events_only: false,
             shared_in: false,
+            color_here: false,
         };
         let paused = HashSet::new();
         // A writable calendar of one account: the user may still choose
