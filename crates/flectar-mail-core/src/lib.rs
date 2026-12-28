@@ -13460,7 +13460,8 @@ impl Core {
 
         // Whether its server or this app invites the guests is decided
         // below, by what the server last said of its scheduling. One that
-        // said a while ago it schedules for no one may have started to.
+        // said a while ago it schedules for no one may have started to, and
+        // one whose participant identities changed may have stopped.
         if !args.attendees.is_empty() {
             caldav::task::recheck_scheduling_for_meeting(
                 &self.calendar_db,
@@ -13981,6 +13982,31 @@ impl Core {
             return Err(CoreError::Other("event must end after it starts".into()));
         }
         let event_id = args.event_id;
+        // Guests the edit adds are invited as below, as for a new meeting
+        // (see `create_event_with_details`).
+        if args.notify && !args.attendees.is_empty() {
+            let before = self
+                .calendar_db
+                .read(move |conn| repo::calendar::get(conn, event_id))
+                .await?;
+            if let Some(before) = before
+                && args.attendees.iter().any(|guest| {
+                    !before
+                        .attendees
+                        .iter()
+                        .any(|had| had.email.trim().eq_ignore_ascii_case(guest.email.trim()))
+                })
+            {
+                caldav::task::recheck_scheduling_for_meeting(
+                    &self.calendar_db,
+                    &self.db,
+                    &self.credentials,
+                    before.account_id,
+                    before.calendar_id,
+                )
+                .await;
+            }
+        }
         let (stored, calendar, scheduling) = self.edit_context(event_id).await?;
         let existing = stored.event.clone();
         // An event without a title may stay so, as it came.

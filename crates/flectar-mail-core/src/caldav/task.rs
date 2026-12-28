@@ -617,10 +617,11 @@ pub(crate) enum Asking {
     /// [`repo::caldav::identities_seen`]), and when its answer is a day old,
     /// or an hour when it scheduled for no one.
     Cycle,
-    /// A meeting with guests is about to be made in one of its calendars,
-    /// whose invitations go by this app's mail when it doesn't schedule for
-    /// its organizer: when it said it schedules for no one a few minutes ago
-    /// or more.
+    /// Guests are about to be invited to a meeting in one of its calendars,
+    /// by its server when it schedules for the organizer and by this app's
+    /// mail otherwise: when it said it schedules for no one a few minutes
+    /// ago or more, and whatever it said once its participant identities
+    /// changed since.
     NewMeeting,
 }
 
@@ -635,6 +636,8 @@ pub(crate) fn jmap_scheduling_due(
     match (known, asking) {
         (None, Asking::Cycle) => true,
         (None, Asking::NewMeeting) => false,
+        // Known to be outdated (see [`repo::caldav::identities_seen`]).
+        (Some((_, 0)), _) => true,
         (Some((scheduling, checked_at)), asking) => {
             let held_for = match (scheduling.auto_schedule, asking) {
                 (true, Asking::Cycle) => SCHEDULING_REFRESH_MS,
@@ -671,13 +674,15 @@ pub(crate) async fn refresh_jmap_scheduling(
     keep_scheduling(db, cfg, scheduling).await
 }
 
-/// Before a meeting with guests is made in the calendar `calendar_id`, or
+/// Before guests are invited to a meeting in the calendar `calendar_id`, or
 /// the account's default calendar when None: asks its JMAP server again
-/// whom it schedules for when it said no one a few minutes ago or more (see
-/// [`Asking::NewMeeting`]), so that its invitations don't go by this app's
-/// mail for a server that has started to schedule since. Best effort, and
-/// for a few seconds at most: the meeting is made either way, by what is
-/// known then.
+/// whom it schedules for when that is due (see [`Asking::NewMeeting`]), so
+/// that the invitations don't go by this app's mail for a server that has
+/// started to schedule since, nor are left to one that has stopped. Best
+/// effort, and for a few seconds at most: the meeting is saved either way,
+/// by what is known then. Not while its connection's last sync failed, as
+/// when its server asked to wait or refused the password: its calendar task
+/// tries again.
 pub(crate) async fn recheck_scheduling_for_meeting(
     db: &Db,
     mail_db: &Db,
@@ -685,7 +690,7 @@ pub(crate) async fn recheck_scheduling_for_meeting(
     account_id: i64,
     calendar_id: Option<i64>,
 ) {
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(3);
     let due = db
         .read(move |conn| to_ask_before_meeting(conn, account_id, calendar_id, now_ms()))
         .await;
@@ -718,7 +723,8 @@ pub(crate) async fn recheck_scheduling_for_meeting(
 /// The JMAP connection to ask whom it schedules for at `now`, before a
 /// meeting with guests is made in the calendar `calendar_id`, or the
 /// default calendar of the account `account_id` when None (see
-/// [`Asking::NewMeeting`]). None when there is nothing to ask.
+/// [`Asking::NewMeeting`]). None when there is nothing to ask, and while the
+/// connection's last sync failed (see [`recheck_scheduling_for_meeting`]).
 pub(crate) fn to_ask_before_meeting(
     conn: &rusqlite::Connection,
     account_id: i64,
@@ -737,7 +743,8 @@ pub(crate) fn to_ask_before_meeting(
     if !jmap_scheduling_due(known.as_ref(), now, Asking::NewMeeting) {
         return Ok(None);
     }
-    Ok(repo::caldav::get_connection(conn, calendar.connection_id)?.filter(|cfg| cfg.enabled))
+    Ok(repo::caldav::get_connection(conn, calendar.connection_id)?
+        .filter(|cfg| cfg.enabled && cfg.last_error.is_none()))
 }
 
 /// A JMAP session of the server of the account `account_id`, signed in as
@@ -2366,9 +2373,12 @@ mod tests {
         assert!(due(&none, 60 * MINUTE, Asking::Cycle));
         assert!(!due(&none, 4 * MINUTE, Asking::NewMeeting));
         assert!(due(&none, 5 * MINUTE, Asking::NewMeeting));
-        // Asked again once its identities changed (see
-        // `repo::caldav::identities_seen`).
-        assert!(due(&some, now, Asking::Cycle));
+        // Whatever it said, once its identities changed (see
+        // `repo::caldav::identities_seen`), and before a meeting too.
+        for scheduling in [&some, &none] {
+            assert!(due(scheduling, now, Asking::Cycle));
+            assert!(due(scheduling, now, Asking::NewMeeting));
+        }
     }
 
     #[test]
