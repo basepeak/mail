@@ -13708,7 +13708,7 @@ impl Core {
             _ => return Err(CoreError::Other("invalid RSVP response".into())),
         };
         let event_id = args.event_id;
-        let (row, invited, held_by, held_series, scheduling, default) = self
+        let (row, invited, held_by, held_series, (scheduling, to_send_by), default) = self
             .calendar_db
             .read(move |conn| {
                 let mut row = repo::calendar::sync_row_for(conn, event_id)?
@@ -13724,8 +13724,17 @@ impl Core {
                     .filter(|_| row.caldav_href.is_some())
                     .or(held_series.as_ref().map(|(_, calendar_id)| *calendar_id));
                 let (held_by, scheduling) = calendar_in(conn, held_in)?;
+                // Who tells the organizer goes by an answer still current.
+                let to_send_by = scheduling_to_send_by(conn, held_by.as_ref())?;
                 let default = repo::caldav::default_calendar(conn, row.event.account_id)?;
-                Ok((row, invited, held_by, held_series, scheduling, default))
+                Ok((
+                    row,
+                    invited,
+                    held_by,
+                    held_series,
+                    (scheduling, to_send_by),
+                    default,
+                ))
             })
             .await?;
         if !event_edit::may_answer(&row.event, held_by.as_ref()) {
@@ -13762,7 +13771,7 @@ impl Core {
         let answering = Answering::of(&account, &identities, &ev.attendees, scheduling.as_ref());
         let route = AnswerRoute::of(
             held_by.as_ref(),
-            scheduling.as_ref(),
+            to_send_by.as_ref(),
             invitation
                 .as_deref()
                 .is_some_and(calendar::client_schedules),
@@ -14871,11 +14880,23 @@ impl Core {
         // archived invitation email resurrect the event. Purely local rows
         // go right away.
         if ev.calendar_id.is_some() {
+            // Its server cancels it as decided above, by which the
+            // cancellation was mailed or not: whatever it says of its
+            // scheduling meanwhile, one of the two tells the guests.
+            let account_id = ev.account_id;
             self.calendar_db
-                .write(move |conn| repo::calendar::mark_deleted(conn, event_id))
+                .write(move |conn| {
+                    repo::calendar::mark_deleted(conn, event_id)?;
+                    Self::queue_decided_cal_push(
+                        conn,
+                        event_id,
+                        account_id,
+                        "cal_delete",
+                        server_tells,
+                    )
+                })
                 .await?;
-            self.enqueue_cal_push(event_id, ev.account_id, "cal_delete", server_tells)
-                .await?;
+            self.nudge_cal(Some(account_id)).await;
         } else if ev.message_id.is_some() {
             self.calendar_db
                 .write(move |conn| repo::calendar::mark_deleted(conn, event_id))
@@ -16078,8 +16099,24 @@ impl Core {
         if !repo::caldav::account_has_connections(conn, account_id)? {
             return Ok(false);
         }
+        let server = tell && Self::server_schedules_in(conn, event_id, kind == "cal_delete")?;
+        Self::queue_decided_cal_push(conn, event_id, account_id, kind, server)
+    }
+
+    /// Queue the change just made to the event `event_id`, `kind`, as
+    /// [`Self::queue_cal_push`] does, its JMAP server to tell the meeting's
+    /// people of it when `server`, as was decided when it was made.
+    fn queue_decided_cal_push(
+        conn: &rusqlite::Connection,
+        event_id: i64,
+        account_id: i64,
+        kind: &str,
+        server: bool,
+    ) -> Result<bool> {
+        if !repo::caldav::account_has_connections(conn, account_id)? {
+            return Ok(false);
+        }
         let deletion = kind == "cal_delete";
-        let server = tell && Self::server_schedules_in(conn, event_id, deletion)?;
         let server_schedules =
             repo::calendar::note_server_schedules(conn, event_id, server, deletion)?;
         // Dirty guards the row against being clobbered by a pull that
@@ -32546,6 +32583,41 @@ mod invitation_tests {
         let queued = queued_answers(&core).await;
         assert_eq!(queued.len(), 4);
         assert_eq!(queued[3].1.get("schedule"), None);
+    }
+
+    /// A JMAP server whose answer that it schedules for the guest is known
+    /// to be outdated, as its participant identities changed since, may no
+    /// longer: this app tells the organizer of the answer, and the server is
+    /// asked not to, rather than no one telling them.
+    #[tokio::test]
+    async fn an_outdated_jmap_answer_leaves_the_organizer_to_this_apps_mail() {
+        let (core, _temp, id) = invited().await;
+        let event = invitations(&core, id).await[0].id;
+        held_by(&core, event, CalendarConnectionKind::Jmap).await;
+        core.calendar_db
+            .write(|conn| {
+                conn.execute(
+                    "UPDATE calendar_connections
+                     SET auto_schedule = 1, schedule_addresses = '[\"me@test.dev\"]',
+                         schedule_checked_at = 0
+                     WHERE id = 5",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        core.rsvp_event(answer(event, "accepted", None))
+            .await
+            .unwrap();
+        assert_eq!(drafts(&core).await, 1, "this app tells the organizer");
+        let queued = queued_answers(&core).await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0].1.get("schedule"),
+            None,
+            "the server is asked not to"
+        );
     }
 
     /// Has the organizer of `event` hear by mail that it is accepted, as
