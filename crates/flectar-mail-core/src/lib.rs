@@ -14118,11 +14118,16 @@ impl Core {
             let mut after = stored.clone();
             after.event.attendees = guests_after_edit(&existing.attendees, &args.attendees);
             // As the push is to go (see [`Self::queue_cal_push`]).
+            let to_send_by = calendar.clone();
+            let to_send_by = self
+                .calendar_db
+                .read(move |conn| scheduling_to_send_by(conn, to_send_by.as_ref()))
+                .await?;
             let server_schedules = stored.server_schedules
                 || event_edit::server_schedules(
                     &after.event,
                     calendar.as_ref(),
-                    scheduling.as_ref(),
+                    to_send_by.as_ref(),
                     false,
                 );
             if !guests_of(
@@ -14560,7 +14565,7 @@ impl Core {
         own: Option<OwnChange>,
         tell: bool,
     ) -> Result<()> {
-        let (row, calendar, scheduling) = edit_context_in(conn, event_id)?;
+        let (row, calendar, _) = edit_context_in(conn, event_id)?;
         let mut copy = caldav::push::edited_copy(&row, email)
             .ok_or_else(|| CoreError::NotFound("series".into()))?;
         if let Some(own) = own {
@@ -14577,7 +14582,7 @@ impl Core {
                     && event_edit::server_schedules(
                         &row.event,
                         calendar.as_ref(),
-                        scheduling.as_ref(),
+                        scheduling_to_send_by(conn, calendar.as_ref())?.as_ref(),
                         false,
                     ),
             };
@@ -14677,7 +14682,7 @@ impl Core {
                 let tx = conn.transaction()?;
                 let result = (|| {
                     let conn = &tx;
-                    let (row, calendar, scheduling) = edit_context_in(conn, event_id)?;
+                    let (row, calendar, _) = edit_context_in(conn, event_id)?;
                     if calendar.as_ref().is_some_and(|calendar| calendar.read_only) {
                         return Err(CoreError::Other("calendar is read-only".into()));
                     }
@@ -14719,7 +14724,7 @@ impl Core {
                             && event_edit::server_schedules(
                                 &row.event,
                                 calendar.as_ref(),
-                                scheduling.as_ref(),
+                                scheduling_to_send_by(conn, calendar.as_ref())?.as_ref(),
                                 false,
                             ),
                     };
@@ -14826,8 +14831,13 @@ impl Core {
         event_edit::check_deletion(ev, calendar.as_ref())?;
         let tell =
             notify || (ev.is_local && !event_edit::is_over(ev, row.ical_raw.as_deref(), now_ms()));
+        let to_send_by = calendar.clone();
+        let to_send_by = self
+            .calendar_db
+            .read(move |conn| scheduling_to_send_by(conn, to_send_by.as_ref()))
+            .await?;
         let server_tells =
-            tell && event_edit::server_schedules(ev, calendar.as_ref(), scheduling.as_ref(), true);
+            tell && event_edit::server_schedules(ev, calendar.as_ref(), to_send_by.as_ref(), true);
         if notify && ev.is_local && !ev.attendees.is_empty() {
             let account_id = ev.account_id;
             let (account, own) = self
@@ -16090,7 +16100,8 @@ impl Core {
         event_id: i64,
         deletion: bool,
     ) -> Result<bool> {
-        let (row, calendar, scheduling) = edit_context_in(conn, event_id)?;
+        let (row, calendar, _) = edit_context_in(conn, event_id)?;
+        let scheduling = scheduling_to_send_by(conn, calendar.as_ref())?;
         Ok(event_edit::server_schedules(
             &row.event,
             calendar.as_ref(),
@@ -20007,6 +20018,24 @@ fn edit_context_in(
     repo::jmap_calendars::mark_private(conn, std::slice::from_mut(&mut row.event))?;
     let (calendar, scheduling) = calendar_in(conn, row.event.calendar_id)?;
     Ok((row, calendar, scheduling))
+}
+
+/// What the server of `calendar` said of its scheduling, to decide by
+/// whether it is to tell a meeting's people of a change (see
+/// [`event_edit::server_schedules`]): none once that answer is known to be
+/// outdated, as its participant identities changed since (see
+/// [`repo::caldav::identities_seen`]), until it is asked again. It may no
+/// longer schedule for them, and this app tells them then, rather than no one.
+fn scheduling_to_send_by(
+    conn: &rusqlite::Connection,
+    calendar: Option<&Calendar>,
+) -> Result<Option<caldav::discovery::Scheduling>> {
+    let Some(calendar) = calendar else {
+        return Ok(None);
+    };
+    Ok(repo::caldav::scheduling(conn, calendar.connection_id)?
+        .filter(|(_, checked_at)| *checked_at != 0)
+        .map(|(scheduling, _)| scheduling))
 }
 
 /// The calendar `calendar_id` and what its server said of its scheduling.

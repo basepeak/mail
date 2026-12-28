@@ -12745,22 +12745,31 @@ async fn a_jmap_server_that_scheduled_for_no_one_is_asked_again_before_a_meeting
     let asked = mock.calls("ParticipantIdentity/get").len();
     refresh(&ctx, &mock, &cfg, Asking::NewMeeting).await;
     assert_eq!(mock.calls("ParticipantIdentity/get").len(), asked);
-    // Nor one whose last sync failed, as when it asked to wait or refused
-    // the password: its calendar task tries again.
-    ctx.calendar_db
-        .write(move |conn| {
-            conn.execute(
-                "UPDATE calendar_connections
-                 SET auto_schedule = 0, schedule_addresses = '[]', last_error = 'Sign in again'
-                 WHERE id = ?1",
-                [connection],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    // Nor one whose last sync was refused the password, or couldn't reach
+    // it, or was asked to wait: its calendar task tries again. A change the
+    // server refused is no reason to wait.
+    let last_error = |error: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.calendar_db
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE calendar_connections
+                         SET auto_schedule = 0, schedule_addresses = '[]', last_error = ?2
+                         WHERE id = ?1",
+                        rusqlite::params![connection, error],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    };
+    last_error("needs_reauth").await;
     age_scheduling(&ctx, connection, 10 * MINUTE).await;
     assert_eq!(to_ask().await, None);
+    last_error("refused\njmap error: CalendarEvent/set refused: forbidden").await;
+    assert_eq!(to_ask().await, Some(connection));
     mock.task.abort();
 }
 
@@ -12864,18 +12873,23 @@ async fn a_meeting_asks_a_jmap_server_that_scheduled_for_no_one_whom_it_schedule
         "the server invites the guest"
     );
     assert_eq!(mock.calls("ParticipantIdentity/get").len(), 1);
-    let mailed: i64 = core
-        .db
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM messages WHERE is_draft = 1",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(mailed, 0, "this app mails no invitation");
+    // The invitations this app mailed.
+    let mailed = || {
+        let core = &core;
+        async move {
+            core.db
+                .read(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM messages WHERE is_draft = 1",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(mailed().await, 0, "this app mails no invitation");
 
     // A meeting saved alone, and the guest added later.
     calendars.lock().unwrap().identities = Some(Vec::new());
@@ -12933,6 +12947,69 @@ async fn a_meeting_asks_a_jmap_server_that_scheduled_for_no_one_whom_it_schedule
         decided(alone.id).await,
         (true, vec!["me@test.dev".to_owned()])
     );
+    assert_eq!(mailed().await, 0, "nor of the guest the edit added");
+
+    // A positive answer known to be outdated, as the server's identities
+    // changed, whose server can't be asked now: this app invites the guest
+    // and the server is asked not to, rather than leaving it to a server
+    // that may no longer schedule for the organizer. First while the
+    // connection's last sync couldn't reach it, then without a password.
+    calendars.lock().unwrap().identities = Some(Vec::new());
+    let unreachable = |last_error: Option<&'static str>| {
+        let core = &core;
+        async move {
+            core.calendar_db
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE calendar_connections
+                         SET auto_schedule = 1, schedule_addresses = '[\"me@test.dev\"]',
+                             schedule_checked_at = 0, last_error = ?1",
+                        [last_error],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    };
+    let meeting = |summary: &'static str| {
+        let core = &core;
+        async move {
+            core.create_event(CreateEventArgs {
+                account_id: 1,
+                calendar_id: None,
+                summary: summary.into(),
+                description: None,
+                location: None,
+                join_url: None,
+                starts_at: 1_797_840_000_000,
+                ends_at: 1_797_843_600_000,
+                all_day: false,
+                attendees: vec![guest("guest@example.com")],
+                url: None,
+            })
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    unreachable(Some("offline")).await;
+    let planning = meeting("Planning").await;
+    assert_eq!(mock.calls("ParticipantIdentity/get").len(), 2, "held off");
+    assert!(!decided(planning).await.0, "this app invites the guest");
+    assert_eq!(mailed().await, 1);
+    unreachable(None).await;
+    credentials::delete_async(core.credentials.clone(), 1, Slot::Password)
+        .await
+        .unwrap();
+    let standup = meeting("Standup").await;
+    assert_eq!(
+        mock.calls("ParticipantIdentity/get").len(),
+        2,
+        "not signed in"
+    );
+    assert!(!decided(standup).await.0, "this app invites the guest");
+    assert_eq!(mailed().await, 2);
     mock.task.abort();
 }
 

@@ -680,9 +680,9 @@ pub(crate) async fn refresh_jmap_scheduling(
 /// that the invitations don't go by this app's mail for a server that has
 /// started to schedule since, nor are left to one that has stopped. Best
 /// effort, and for a few seconds at most: the meeting is saved either way,
-/// by what is known then. Not while its connection's last sync failed, as
-/// when its server asked to wait or refused the password: its calendar task
-/// tries again.
+/// by what is known then. Not while its connection's last sync couldn't
+/// reach its server, was refused the password or was asked to wait (see
+/// [`holds_off`]): its calendar task tries again.
 pub(crate) async fn recheck_scheduling_for_meeting(
     db: &Db,
     mail_db: &Db,
@@ -724,7 +724,7 @@ pub(crate) async fn recheck_scheduling_for_meeting(
 /// meeting with guests is made in the calendar `calendar_id`, or the
 /// default calendar of the account `account_id` when None (see
 /// [`Asking::NewMeeting`]). None when there is nothing to ask, and while the
-/// connection's last sync failed (see [`recheck_scheduling_for_meeting`]).
+/// connection's last error says to hold off (see [`holds_off`]).
 pub(crate) fn to_ask_before_meeting(
     conn: &rusqlite::Connection,
     account_id: i64,
@@ -744,7 +744,20 @@ pub(crate) fn to_ask_before_meeting(
         return Ok(None);
     }
     Ok(repo::caldav::get_connection(conn, calendar.connection_id)?
-        .filter(|cfg| cfg.enabled && cfg.last_error.is_none()))
+        .filter(|cfg| cfg.enabled && !cfg.last_error.as_deref().is_some_and(holds_off)))
+}
+
+/// Whether a connection whose last sync ended in `last_error`, as
+/// [`error_text`] wrote it, is to be left alone until its calendar task
+/// tries again: its server couldn't be reached, refused the password, or
+/// asked to wait. Not for an error of one change, such as one the server
+/// refused, which stays until that change goes or is dropped.
+fn holds_off(last_error: &str) -> bool {
+    let reason = last_error.lines().next().unwrap_or_default();
+    reason == CoreError::Offline.code()
+        || reason == CoreError::NeedsReauth.code()
+        || reason.starts_with("network error: ")
+        || reason.contains(" asked to wait: ")
 }
 
 /// A JMAP session of the server of the account `account_id`, signed in as
@@ -2379,6 +2392,25 @@ mod tests {
             assert!(due(scheduling, now, Asking::Cycle));
             assert!(due(scheduling, now, Asking::NewMeeting));
         }
+    }
+
+    #[test]
+    fn a_connection_holds_off_a_meeting_s_question_for_its_server_alone() {
+        let text = |error: CoreError| error_text(&error);
+        assert!(holds_off(&text(CoreError::Offline)));
+        assert!(holds_off(&text(CoreError::NeedsReauth)));
+        assert!(holds_off(&text(CoreError::Network("timed out".into()))));
+        assert!(holds_off(&text(CoreError::RateLimited {
+            service: "jmap.example.com".into(),
+            kind: crate::error::LimitKind::Requests,
+            retry_after: None,
+            detail: "slow down".into(),
+        })));
+        // A change the server refused stays until it goes.
+        assert!(!holds_off(&text(CoreError::JmapRefused(
+            "CalendarEvent/set refused: forbidden".into()
+        ))));
+        assert!(!holds_off("Could not upload events"));
     }
 
     #[test]
