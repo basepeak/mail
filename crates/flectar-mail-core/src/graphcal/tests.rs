@@ -2057,7 +2057,8 @@ fn round(events: Vec<serde_json::Value>, link: &str) -> Response {
     }))
 }
 
-/// The ids of the events here, and the days left ahead in the window.
+/// The ids of the events here, and the days left ahead in the window, to the
+/// nearest one: the clock may stand still between two readings of it.
 async fn held(db: &Db) -> (Vec<String>, Option<i64>) {
     db.read(|conn| {
         let ids = conn
@@ -2068,7 +2069,8 @@ async fn held(db: &Db) -> (Vec<String>, Option<i64>) {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let until = repo::caldav::sync_state(conn, 1)?.0;
-        let left = until.map(|until| (until.parse::<i64>().unwrap() - now_ms()) / DAY_MS);
+        let left =
+            until.map(|until| (until.parse::<i64>().unwrap() - now_ms() + DAY_MS / 2) / DAY_MS);
         Ok((ids, left))
     })
     .await
@@ -2124,18 +2126,18 @@ async fn the_window_moves_on_when_too_little_is_left_ahead() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(sync().await, Vec::<String>::new());
-        assert_eq!(held(db).await, (vec!["soon".into()], Some(399)));
+        assert_eq!(held(db).await, (vec!["soon".into()], Some(400)));
 
         // A window that isn't due stays.
         window_left(db, Some(366)).await;
         sync().await;
-        assert_eq!(held(db).await, (vec!["soon".into()], Some(365)));
+        assert_eq!(held(db).await, (vec!["soon".into()], Some(366)));
 
         window_left(db, left).await;
         // Of the new window's events, none is told of.
         assert_eq!(sync().await, ["new"]);
         let all = vec!["far".into(), "new".into(), "soon".into()];
-        assert_eq!(held(db).await, (all, Some(399)));
+        assert_eq!(held(db).await, (all, Some(400)));
         sync().await;
         let requests = mock.finish().await;
         let asked: Vec<&str> = requests
@@ -2259,7 +2261,7 @@ async fn events_that_a_whole_round_does_not_name_go() {
             "stays",
             "unsure-series",
         ];
-        assert_eq!(held(db).await, (left.map(str::to_owned).into(), Some(399)));
+        assert_eq!(held(db).await, (left.map(str::to_owned).into(), Some(400)));
         let mailed = db
             .read(|conn| {
                 Ok(conn.query_row(
@@ -2346,7 +2348,7 @@ async fn an_event_outside_the_window_stays_when_outlook_calls_it_removed() {
         } else {
             Vec::new()
         };
-        assert_eq!(held(db).await, (left, Some(399)));
+        assert_eq!(held(db).await, (left, Some(400)));
         assert_eq!(mock.finish().await.len(), if known { 2 } else { 3 });
     }
 }
@@ -2381,6 +2383,108 @@ async fn a_new_window_that_fails_keeps_what_the_old_one_brought() {
 
     let synced = sync_connection(db, &mock.token, 1, 1, &[]).await.unwrap();
     assert!(synced.stopped.is_none() && synced.calendar_error.is_none());
-    assert_eq!(held(db).await, (vec!["new".into()], Some(399)));
+    assert_eq!(held(db).await, (vec!["new".into()], Some(400)));
     mock.finish().await;
+}
+
+/// Outlook says a calendar's color but takes none of ours, so one chosen
+/// here stays on this device.
+#[tokio::test]
+async fn calendars_take_outlooks_names_and_colors_but_for_those_chosen_here() {
+    let (_temp, core) = core().await;
+    core.calendar_db
+        .write(|conn| {
+            conn.execute_batch(
+                "INSERT INTO calendars (id, account_id, connection_id, url, color)
+                 VALUES (2, 1, 1, 'calendar-2', '#123456');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let colors = async || {
+        let mut calendars = core.list_calendars(Some(1)).await.unwrap();
+        calendars.sort_by_key(|calendar| calendar.id);
+        calendars
+            .into_iter()
+            .map(|calendar| calendar.color.unwrap())
+            .collect::<Vec<_>>()
+    };
+    // The one without a color gets one here.
+    let unused = crate::calendar_colors::PALETTE[0];
+    assert_eq!(colors().await, [unused, "#123456"]);
+    let mut events = core.bus.subscribe();
+    let chosen = core.set_calendar_color(2, "#D50000").await.unwrap();
+    assert!(chosen.color_here);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(crate::events::CoreEvent::CalendarUpdated { account_id: 1 })
+    ));
+    assert!(core.set_calendar_color(2, "red").await.is_err());
+    assert_eq!(colors().await, [unused, "#d50000"]);
+
+    let listed = |first: &str| {
+        Response::json(json!({"value": [
+            {"id": "calendar-1", "name": "Calendar", "hexColor": first},
+            {"id": "calendar-2", "name": "Team", "hexColor": "#0078D4"},
+            {"id": "not-here", "name": "New", "hexColor": "#0078D4"},
+        ]}))
+    };
+    // A calendar whose color nobody chose has an empty one in Outlook.
+    let mut mock = MockGraph::start(vec![listed(""), listed("#A6D1F5"), listed("#A6D1F5")]).await;
+    for (changed, first) in [(true, unused), (true, "#a6d1f5"), (false, "#a6d1f5")] {
+        let taken = take_names_and_colors(&core.calendar_db, &mock.token, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(taken, changed);
+        assert_eq!(colors().await, [first, "#d50000"]);
+        // They have the names they have in Outlook, too.
+        let calendars = core.list_calendars(Some(1)).await.unwrap();
+        let mut names: Vec<_> = calendars
+            .iter()
+            .map(|calendar| calendar.display_name.clone().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Calendar", "Team"]);
+    }
+    mock.finish().await;
+    // It goes back to the color it has in Outlook now.
+    let mut events = core.bus.subscribe();
+    let dropped = core.drop_own_calendar_color(2).await.unwrap();
+    assert_eq!(dropped.color.as_deref(), Some("#0078d4"));
+    assert!(!dropped.color_here);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(crate::events::CoreEvent::CalendarUpdated { account_id: 1 })
+    ));
+    assert_eq!(colors().await, ["#a6d1f5", "#0078d4"]);
+    assert!(core.drop_own_calendar_color(99).await.is_err());
+}
+
+/// A color goes to the server first, so one that can't be reached or signed
+/// in to changes nothing here.
+#[tokio::test]
+async fn a_color_the_server_never_heard_of_is_not_taken_here() {
+    let (_temp, core) = core().await;
+    core.calendar_db
+        .write(|conn| {
+            conn.execute_batch(
+                "INSERT INTO calendar_connections (id, account_id, kind, base_url, username)
+                 VALUES (2, 1, 'generic', 'https://dav.example.com/', 'me');
+                 INSERT INTO calendars (id, account_id, connection_id, url, color)
+                 VALUES (3, 1, 2, 'https://dav.example.com/home/work/', '#123456');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(core.set_calendar_color(3, "#d50000").await.is_err());
+    let color = core
+        .calendar_db
+        .read(|conn| repo::caldav::get_calendar(conn, 3))
+        .await
+        .unwrap()
+        .unwrap()
+        .color;
+    assert_eq!(color.as_deref(), Some("#123456"));
 }

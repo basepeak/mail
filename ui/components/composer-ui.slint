@@ -1,4 +1,4 @@
-import { AccountRow, ComposeAttachment, ComposeLink, ComposeContact, ComposeEditorTile, EmailTemplateRow, LocalizedMessage } from "../models.slint";
+import { AccountRow, ComposeAttachment, ComposeLink, ComposeMissing, ComposeContact, ComposeEditorTile, EmailTemplateRow, LocalizedMessage, SendCheckFiles } from "../models.slint";
 import { PopupMenuEntry } from "popup-menu.slint";
 import { AppTheme } from "../design-system.slint";
 import { EmailComposer } from "email-composer.slint";
@@ -48,6 +48,10 @@ export global ComposerUi {
     in property <string> attachment-size: "";
     // Files the message sends by link, and whether a storage service is there to send them.
     in property <[ComposeLink]> links: [];
+    // The files of a forwarded message that couldn't be fetched, and how many came last.
+    in property <ComposeMissing> missing;
+    in property <int> files-added: 0;
+    callback retry-files;
     in property <bool> link-sharing: false;
     // The message's JPEG photos that can go out shrunk: how many, their size as they go out
     // and at full size, whether they go out shrunk, and whether they're being shrunk.
@@ -64,11 +68,13 @@ export global ComposerUi {
     in property <bool> attaching-files: false;
     // The message goes out as plain text only.
     in property <bool> plain-text: false;
-    // What sending asks first: "subject", or "attachment" with the keyword the
-    // message mentions. Answered "send", "attach" or "cancel".
+    // What sending asks first: "files" with those that aren't here, "subject", or
+    // "attachment" with the keyword the message mentions. Answered "send", "retry",
+    // "attach" or "cancel".
     in-out property <bool> send-check-open: false;
     in property <string> send-check;
     in property <string> send-check-keyword;
+    in property <SendCheckFiles> send-check-files;
     callback answer-send-check(string);
     in property <[EmailTemplateRow]> templates: [];
     in property <LocalizedMessage> message;
@@ -134,6 +140,13 @@ export global ComposerUi {
     // The original, drawn read-only by the reader's renderer.
     in property <[ComposeEditorTile]> quote-tiles: [];
     in property <float> quote-height: 0;
+    // Goes up when the text changed from outside the field: its cursor then goes to the
+    // selection above. The view stays where it is while `view-stays` and the caret is at
+    // `view-stays-at`, moving only with the text, by `view-shift`.
+    in property <int> cursor-moves: 0;
+    in property <bool> view-stays: false;
+    in property <float> view-stays-at: 0;
+    in property <float> view-shift: 0;
     // Published by the editor surface for the Rust layout.
     in-out property <length> editor-width;
     in-out property <length> editor-viewport-height;
@@ -193,6 +206,12 @@ export global ComposerUi {
     callback link(string, string, int, int);
     // Translating the message (#240): see EmailComposer.
     in property <bool> translate-shown: false;
+    // Google Translate is the service.
+    in property <bool> translate-with-google: false;
+    // How many texts Google translated for this message, and whether one of
+    // them still stands in it as it came.
+    in property <int> google-translations: 0;
+    pure callback google-translation-stands(string) -> bool;
     in property <[string]> translate-choices: [];
     in-out property <int> translate-index: 0;
     in-out property <bool> translate-open: false;
@@ -270,6 +289,8 @@ export component BoundComposer inherits EmailComposer {
     shrinking-photos: ComposerUi.shrinking-photos;
     request-receipt <=> ComposerUi.request-receipt;
     translate-shown: ComposerUi.translate-shown;
+    translate-with-google: ComposerUi.translate-with-google;
+    translated-by-google: ComposerUi.google-translations > 0 && ComposerUi.google-translation-stands(self.body);
     translate-choices: ComposerUi.translate-choices;
     translate-index <=> ComposerUi.translate-index;
     translate-open <=> ComposerUi.translate-open;
@@ -290,11 +311,20 @@ export component BoundComposer inherits EmailComposer {
     send-check-open <=> ComposerUi.send-check-open;
     send-check: ComposerUi.send-check;
     send-check-keyword: ComposerUi.send-check-keyword;
+    send-check-files: ComposerUi.send-check-files;
+    missing: ComposerUi.missing;
+    files-added: ComposerUi.files-added;
+    retry-files => { ComposerUi.retry-files(); }
     answer-send-check(answer) => { ComposerUi.answer-send-check(answer); }
     from-label <=> ComposerUi.from-label;
     notice-is-error: ComposerUi.notice-is-error;
     selection-start: ComposerUi.selection-start;
     selection-end: ComposerUi.selection-end;
+    cursor-moves: ComposerUi.cursor-moves;
+    view-stays: ComposerUi.view-stays;
+    view-stays-at: ComposerUi.view-stays-at;
+    text-revision: ComposerUi.text-revision;
+    view-shift: ComposerUi.view-shift;
     editor-tiles: ComposerUi.editor-tiles;
     editor-content-height: ComposerUi.editor-content-height;
     editor-caret-x: ComposerUi.editor-caret-x;
@@ -357,7 +387,6 @@ export component BoundComposer inherits EmailComposer {
     accent-background: AppTheme.accent-soft;
 
     // By the user or the app: whoever keeps the message looks at what is new.
-    property <int> text-revision: ComposerUi.text-revision;
     changed text-revision => { ComposerUi.changed(); }
     changed body => { ComposerUi.changed(); }
     changed to => { ComposerUi.changed(); }

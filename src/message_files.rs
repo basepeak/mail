@@ -46,7 +46,9 @@ pub(super) fn attach(reader: &ReaderRef) {
     reader.global::<MessageFiles>().on_save(move || {
         let target = match crate::reader_host::shown_target(&env.state, key) {
             Some(MailTarget::Message { id, .. }) => ActionTarget::Messages(vec![id]),
-            Some(MailTarget::Thread(thread)) => ActionTarget::Threads(vec![thread]),
+            Some(MailTarget::Thread(thread) | MailTarget::Scheduled(thread)) => {
+                ActionTarget::Threads(vec![thread])
+            }
             Some(MailTarget::Drafts(thread)) => ActionTarget::Drafts(vec![thread]),
             None => return,
         };
@@ -63,7 +65,9 @@ pub(super) fn attach(reader: &ReaderRef) {
 /// A row that is about a draft has none: its conversation's other messages
 /// aren't what it shows.
 pub(super) fn targets(state: &InboxState, trigger_id: i32) -> Vec<ActionTarget> {
-    action_targets(state, trigger_id, |row| row.listed_for() == ListedFor::Mail)
+    action_targets(state, trigger_id, |row| {
+        matches!(row.listed_for(), ListedFor::Mail | ListedFor::Trash)
+    })
 }
 
 /// Save the messages of `targets`, chosen in the list.

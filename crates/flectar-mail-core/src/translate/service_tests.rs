@@ -686,6 +686,102 @@ async fn a_model_too_slow_for_its_gateway_gets_smaller_requests() {
     assert_eq!(sizes, [10, 5, 5]);
 }
 
+/// Whether each request asked for JSON mode, and for how many texts.
+fn asked_for(requests: &Mutex<Vec<crate::translate::test_server::Request>>) -> Vec<(bool, usize)> {
+    let requests = requests.lock().unwrap();
+    let asked = requests.iter().map(|request| {
+        let json_mode = request.json().get("response_format").is_some();
+        (json_mode, model_answers(request).len())
+    });
+    asked.collect()
+}
+
+/// `count` texts of 100 bytes.
+fn hundred_bytes_each(count: usize) -> Vec<Piece> {
+    let texts: Vec<String> = (0..count).map(|n| format!("Satz {n:095}")).collect();
+    pieces(&texts.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The last texts of a message never come in JSON mode, though they are few.
+/// Without it they come at once, and what is left goes the same way.
+#[tokio::test]
+async fn a_small_request_stuck_in_json_mode_is_asked_again_without_it() {
+    let (origin, requests) = server(|_, request| {
+        if request.json().get("response_format").is_some() {
+            return (504, Vec::new(), "{}".to_owned());
+        }
+        says(&shouted(&model_answers(request)).to_string())
+    })
+    .await;
+    let service = small_model(origin);
+    let progress = Progress::default();
+    let few = hundred_bytes_each(MODEL_BYTES_SMALL / 100);
+    let out = service
+        .translate_rest(&few, "en", "English", "", &progress)
+        .await
+        .unwrap();
+    assert!(out.texts.iter().all(|text| text.starts_with("SATZ")));
+    assert_eq!(asked_for(&requests), [(true, 7), (false, 7)]);
+    let more = hundred_bytes_each(50);
+    let out = service
+        .translate_rest(&more, "en", "English", "", &progress)
+        .await
+        .unwrap();
+    assert!(out.texts.iter().all(|text| text.starts_with("SATZ")));
+    // As large as before, since the size wasn't what held it up.
+    assert_eq!(
+        asked_for(&requests)[2..],
+        [(false, MODEL_BYTES / 100), (false, 13)]
+    );
+}
+
+/// The model is slow and not stuck. It is asked twice in the first try, and
+/// from then on once.
+#[tokio::test]
+async fn a_small_request_too_slow_without_json_mode_too_ends_the_try() {
+    let (origin, requests) = server(|_, _| (524, Vec::new(), "{}".to_owned())).await;
+    let service = small_model(origin);
+    let progress = Progress::default();
+    let few = hundred_bytes_each(5);
+    for tries in 1..=2 {
+        let got = service
+            .translate_rest(&few, "en", "English", "", &progress)
+            .await;
+        assert_eq!(got.unwrap_err(), TranslationError::TooMany);
+        assert_eq!(requests.lock().unwrap().len(), 1 + tries);
+        assert_eq!(progress.so_far().model_bytes, MODEL_BYTES >> tries);
+    }
+    assert_eq!(asked_for(&requests), [(true, 5), (false, 5), (false, 5)]);
+}
+
+/// A gateway may wait so long that the try is over when it gives up.
+#[tokio::test]
+async fn a_small_request_that_used_up_the_time_is_not_asked_again() {
+    let progress = std::sync::Arc::new(Progress::default());
+    let clock = std::sync::Arc::clone(&progress);
+    let (origin, requests) = server(move |_, _| {
+        clock.wait_out();
+        (504, Vec::new(), "{}".to_owned())
+    })
+    .await;
+    let got = small_model(origin)
+        .translate_rest(&hundred_bytes_each(5), "en", "English", "", &progress)
+        .await;
+    assert_eq!(got.unwrap_err(), TranslationError::TooMany);
+    assert_eq!(asked_for(&requests), [(true, 5)]);
+}
+
+/// The model may still be busy with a large request.
+#[tokio::test]
+async fn a_large_request_that_took_too_long_is_not_asked_twice() {
+    let (origin, requests) = server(|_, _| (504, Vec::new(), "{}".to_owned())).await;
+    let service = small_model(origin);
+    let many = hundred_bytes_each(MODEL_BYTES_SMALL / 100 + 1);
+    let got = service.translate(&many, "en", "English", "").await;
+    assert_eq!(got.unwrap_err(), TranslationError::TooMany);
+    assert_eq!(asked_for(&requests), [(true, 8)]);
+}
+
 /// A paragraph that came whole isn't cut for the smaller requests after it,
 /// which would ask for all of it again.
 #[tokio::test]
@@ -836,6 +932,95 @@ fn a_model_text_counts_only_when_it_is_whole() {
         answer_entries(raw, 2),
         [(1, "Eins\n\tzwei".to_owned()), two]
     );
+}
+
+/// Index-Translate-2B ends some Chinese entries with ” in place of the
+/// closing quote.
+#[test]
+fn a_model_text_may_end_with_a_curly_quote() {
+    let read = |answer: &str, count| -> Vec<String> {
+        let mut entries = answer_entries(answer, count);
+        entries.sort();
+        let ids: Vec<usize> = entries.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, (1..=count).collect::<Vec<_>>(), "{answer}");
+        entries.into_iter().map(|(_, text)| text).collect()
+    };
+    // Only the first ends as it should. The fourth ends with a quotation.
+    let answer = r#"{"texts": [{"id": 1, "text": "关于“服务通知”"}, {"id": 2, "text": "服务将短暂中断。”}, {"id": 3, "text": "请保存<g1>您的工作</g1>。”},
+        {"id": 4, "text": "他说：“明天见。””}, {"id": 5, "text": "谢谢。”}]}"#;
+    assert_eq!(
+        read(answer, 5),
+        [
+            "关于“服务通知”",
+            "服务将短暂中断。",
+            "请保存<g1>您的工作</g1>。",
+            "他说：“明天见。”",
+            "谢谢。"
+        ]
+    );
+    // Whatever closes the entry, and a last one in a code block.
+    for after in ["}", "}}", "}]}", "}\n  ]\n}\n```"] {
+        let answer = format!(r#"{{"texts": [{{"id": 1, "text": "谢谢。”{after}"#);
+        assert_eq!(read(&answer, 1), ["谢谢。"], "{after}");
+    }
+    let beside = r#"{"texts":[], "id":1,"text":"谢谢。”, "id":2,"text":"再见。”}"#;
+    assert_eq!(read(beside, 2), ["谢谢。", "再见。"]);
+    // A quotation inside the sentence, or at its end, keeps its ”.
+    for (written, text) in [
+        ("点击“付款”按钮。", "点击“付款”按钮。"),
+        ("他说：“明天见。", "他说：“明天见。”"),
+        ("„Ja“, sagte sie.", "„Ja“, sagte sie."),
+        ("Powiedział „tak", "Powiedział „tak”"),
+        ("Hon sade ”ja", "Hon sade ”ja”"),
+        (r#"第一行\n\"第二行\""#, "第一行\n\"第二行\""),
+        ("代码{“a”: “b”}, 然后继续。", "代码{“a”: “b”}, 然后继续。"),
+    ] {
+        let answer =
+            format!(r#"{{"texts":[{{"id":1,"text":"{written}”}},{{"id":2,"text":"Zwei"}}]}}"#);
+        assert_eq!(read(&answer, 2), [text, "Zwei"], "{written}");
+    }
+}
+
+/// A ” that may not be the end of a text doesn't cut it short.
+#[test]
+fn a_model_text_is_not_cut_at_a_curly_quote() {
+    let whole = r#"{"texts":[{"id":1,"text":"代码{“a”: “b”}, 然后”}, 继续。"}]}"#;
+    let text = "代码{“a”: “b”}, 然后”}, 继续。".to_owned();
+    assert_eq!(answer_entries(whole, 1), [(1, text)]);
+    for (first, why) in [
+        (
+            r#""代码{“a”: “b”}, 点击"付款"继续。"},"#,
+            "quotes that aren't escaped after it",
+        ),
+        (
+            r#""点击"付款"。”},"#,
+            "quotes that aren't escaped before it",
+        ),
+        (r#""代码{“a”: “b”},"#, "a brace of the text"),
+        (r#""错误\d。”},"#, "an unknown escape"),
+        (r#""字段“name”, "id" 必填。"},"#, "a quoted id"),
+        (
+            r#""Felder “name”, "id" und "text" sind Pflicht."},"#,
+            "a quoted id and text",
+        ),
+        (
+            r#""Maße in 27", "id" fehlt."},"#,
+            "a quoted id after an inch mark",
+        ),
+    ] {
+        let answer = format!(r#"{{"texts":[{{"id":1,"text":{first}{{"id":2,"text":"Zwei"}}]}}"#);
+        assert_eq!(
+            answer_entries(&answer, 2),
+            [(2, "Zwei".to_owned())],
+            "{why}"
+        );
+    }
+    // The answer broke off.
+    for text in ["他说“好”", "他说“好”,", "他说“好”, 然后", "代码{“a”: “b”}"]
+    {
+        let answer = format!(r#"{{"texts":[{{"id":1,"text":"{text}"#);
+        assert!(answer_entries(&answer, 1).is_empty(), "{text}");
+    }
 }
 
 /// Texts that may stand in the wrong place are not used.
@@ -1018,7 +1203,7 @@ async fn microsoft_gets_key_and_optional_region_and_tags_as_html() {
 
 /// The languages Microsoft lists with `"dir": "rtl"`.
 #[test]
-fn microsoft_s_right_to_left_languages_are_known() {
+fn each_service_s_right_to_left_languages_are_known() {
     let microsoft = Service::microsoft("k".into(), String::new());
     for code in [
         "ar", "dv", "fa", "he", "ks", "ku", "prs", "ps", "sd", "ug", "ur",
@@ -1027,6 +1212,18 @@ fn microsoft_s_right_to_left_languages_are_known() {
     }
     assert!(!microsoft.right_to_left("kmr"));
     assert!(!Service::deepl("k".into()).right_to_left("ku"));
+    let google = Service::google("k".into());
+    for (code, right_to_left) in [
+        ("ckb", true),
+        ("he", true),
+        ("ms-Arab", true),
+        ("pa-Arab", true),
+        ("ku", false),
+        ("mni-Mtei", false),
+        ("pa", false),
+    ] {
+        assert_eq!(google.right_to_left(code), right_to_left, "{code}");
+    }
 }
 
 #[test]
@@ -1218,7 +1415,7 @@ async fn the_language_of_most_of_the_text_counts() {
 
 /// Microsoft refuses a language it doesn't have.
 #[test]
-fn microsoft_is_told_only_of_languages_it_has() {
+fn a_service_is_told_only_of_languages_it_has() {
     let targets = ["de", "sr-Cyrl", "sr-Latn", "zh-Hans", "zh-Hant"].map(|code| Target {
         code: code.into(),
         name: String::new(),
@@ -1232,6 +1429,22 @@ fn microsoft_is_told_only_of_languages_it_has() {
     ] {
         let service = Service::microsoft("k".into(), String::new());
         let Service::Microsoft { seems, .. } = service.seeming(language, &targets) else {
+            unreachable!()
+        };
+        assert_eq!(seems, told, "{language:?}");
+    }
+    let targets = ["de", "no", "zh-CN", "zh-TW"].map(|code| Target {
+        code: code.into(),
+        name: String::new(),
+    });
+    for (language, told) in [
+        (Some("nb"), "no"),
+        (Some("zh"), "zh-CN"),
+        (Some("la"), ""),
+        (None, ""),
+    ] {
+        let service = Service::google("k".into());
+        let Service::Google { seems, .. } = service.seeming(language, &targets) else {
             unreachable!()
         };
         assert_eq!(seems, told, "{language:?}");
@@ -1327,4 +1540,312 @@ async fn microsoft_errors_say_what_happened() {
             .await;
         assert_eq!(got.unwrap_err(), error);
     }
+}
+
+#[tokio::test]
+async fn google_gets_the_key_in_its_header_and_tags_as_html() {
+    let (origin, requests) = server(|_, request| {
+        let texts = request.json()["q"].as_array().unwrap().clone();
+        ok(json!({
+            "data": {
+                "translations": texts.iter().map(|text| json!({
+                    "detectedSourceLanguage": "de",
+                    "translatedText": text.as_str().unwrap().to_uppercase(),
+                })).collect::<Vec<_>>()
+            }
+        }))
+    })
+    .await;
+    let service = Service::Google {
+        key: "g-secret".into(),
+        seems: String::new(),
+        base: origin,
+    };
+    assert!(service.keeps_tags());
+    let many: Vec<String> = (0..110).map(|n| format!("Satz <g1>{n}</g1>")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let out = service
+        .translate(&pieces(&many), "en", "English", "Rechnung")
+        .await
+        .unwrap();
+    assert_eq!(out.texts[109], "SATZ <G1>109</G1>");
+    assert_eq!(out.source.as_deref(), Some("de"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "100 texts a request at most");
+    let first = &requests[0];
+    assert_eq!(first.method, "POST");
+    assert_eq!(first.target, "/language/translate/v2");
+    assert_eq!(first.headers["x-goog-api-key"], "g-secret");
+    let body = first.json();
+    assert_eq!(body["q"].as_array().unwrap().len(), 100);
+    assert_eq!(body["target"], "en");
+    assert_eq!(body["format"], "html");
+}
+
+#[tokio::test]
+async fn google_gets_at_most_5_000_characters_at_once() {
+    let (origin, requests) = server(|_, request| {
+        let texts = request.json()["q"].as_array().unwrap().clone();
+        let translated = |text: &Value| json!({ "translatedText": text });
+        let translations: Vec<Value> = texts.iter().map(translated).collect();
+        ok(json!({ "data": { "translations": translations } }))
+    })
+    .await;
+    let service = Service::Google {
+        key: "k".into(),
+        seems: String::new(),
+        base: origin,
+    };
+    // A Chinese character takes three bytes.
+    let long = "這是一個句子。".repeat(1_500);
+    let short = "短句。".repeat(1_000);
+    let texts = [long.as_str(), &short, &short];
+    let out = service
+        .translate(&pieces(&texts), "en", "English", "")
+        .await
+        .unwrap();
+    assert_eq!(out.texts, texts);
+    let requests = requests.lock().unwrap();
+    assert!(requests.len() >= 4, "{}", requests.len());
+    for request in requests.iter() {
+        let texts = request.json()["q"].as_array().unwrap().clone();
+        let characters: usize = texts
+            .iter()
+            .map(|text| text.as_str().unwrap().chars().count())
+            .sum();
+        assert!(characters <= 5_000, "{characters}");
+        assert!(request.body.len() <= 100_000, "{}", request.body.len());
+    }
+}
+
+#[tokio::test]
+async fn google_gets_every_tag_closed_and_may_give_them_a_style() {
+    let (origin, requests) = server(|_, request| {
+        let sent = request.json()["q"][0].as_str().unwrap().to_owned();
+        let style = " style=\";text-align:right;direction:rtl\"";
+        let text = sent
+            .replace("<g1>", &format!("<g1{style}>"))
+            .replace("<x2>", &format!("<x2{style}>"))
+            .replace('\'', "&#39;");
+        ok(json!({ "data": { "translations": [{ "translatedText": text }] } }))
+    })
+    .await;
+    let service = Service::Google {
+        key: "k".into(),
+        seems: String::new(),
+        base: origin,
+    };
+    let text = "It's <g1>a &lt;b c&gt; link</g1><x2/> and more";
+    let out = service
+        .translate(&pieces(&[text]), "he", "Hebrew", "")
+        .await
+        .unwrap();
+    assert_eq!(out.texts, [text.replace('\'', "&#39;")]);
+    let sent = requests.lock().unwrap()[0].json()["q"][0].clone();
+    assert_eq!(sent, text.replace("<x2/>", "<x2></x2>"));
+}
+
+/// Too much in a minute is over soon, the day's limit isn't.
+#[tokio::test]
+async fn google_s_limit_for_a_minute_is_waited_for() {
+    for (reason, calls) in [("userRateLimitExceeded", 2), ("dailyLimitExceeded", 1)] {
+        let (origin, requests) = server(move |call, _| {
+            if call == 0 {
+                let error = json!({ "error": { "errors": [{ "reason": reason }] } });
+                let at_once = vec![("Retry-After", "0".to_owned())];
+                return (403, at_once, error.to_string());
+            }
+            ok(json!({ "data": { "translations": [{ "translatedText": "Yes" }] } }))
+        })
+        .await;
+        let service = Service::Google {
+            key: "k".into(),
+            seems: String::new(),
+            base: origin,
+        };
+        let out = service
+            .translate(&pieces(&["Ja"]), "en", "English", "")
+            .await;
+        assert_eq!(out.is_ok(), calls == 2, "{reason}");
+        assert_eq!(requests.lock().unwrap().len(), calls, "{reason}");
+    }
+}
+
+/// Google told the language only where it can't find it.
+#[tokio::test]
+async fn google_hears_the_language_when_it_can_t_find_it() {
+    let (origin, requests) = server(|_, request| {
+        if request.json()["source"].is_null() {
+            let error = json!({ "error": { "message": "Internal Error" } });
+            let at_once = vec![("Retry-After", "0".to_owned())];
+            return (500, at_once, error.to_string());
+        }
+        ok(json!({ "data": { "translations": [{ "translatedText": "Yes" }] } }))
+    })
+    .await;
+    for (seems, target, translated) in [("de", "en", true), ("", "en", false), ("en", "en", false)]
+    {
+        requests.lock().unwrap().clear();
+        let service = Service::Google {
+            key: "k".into(),
+            seems: seems.into(),
+            base: origin.clone(),
+        };
+        let out = service
+            .translate(&pieces(&["Ja"]), target, "English", "")
+            .await;
+        assert_eq!(out.is_ok(), translated, "{seems}");
+        let requests = requests.lock().unwrap();
+        let told = requests.iter().filter(|it| it.json()["source"] == "de");
+        assert_eq!(told.count(), usize::from(translated), "{seems}");
+        assert_eq!(requests.len(), 2, "{seems}");
+    }
+}
+
+#[test]
+fn google_errors_say_what_happened() {
+    let service_said = |said: &str| TranslationError::Service(said.into());
+    let off = "Cloud Translation API has not been used in project 123 before or it is disabled.";
+    let per_day = "Quota exceeded for quota metric 'Characters' and limit 'Characters per day'.";
+    let per_minute =
+        "Quota exceeded for quota metric 'Characters' and limit 'Characters per minute'.";
+    let suspended = "Permission denied: Consumer 'api_key:secret' has been suspended.";
+    for (status, message, older, newer, error) in [
+        (
+            400,
+            "API key not valid.",
+            "badRequest",
+            "API_KEY_INVALID",
+            TranslationError::KeyRefused,
+        ),
+        (
+            403,
+            "Requests to this API are blocked.",
+            "forbidden",
+            "API_KEY_SERVICE_BLOCKED",
+            TranslationError::KeyRefused,
+        ),
+        (
+            403,
+            "Requests from this IP are blocked.",
+            "forbidden",
+            "API_KEY_IP_ADDRESS_BLOCKED",
+            TranslationError::KeyRefused,
+        ),
+        (
+            403,
+            suspended,
+            "forbidden",
+            "CONSUMER_SUSPENDED",
+            TranslationError::KeyRefused,
+        ),
+        (
+            403,
+            suspended,
+            "forbidden",
+            "",
+            TranslationError::KeyRefused,
+        ),
+        (
+            403,
+            off,
+            "accessNotConfigured",
+            "SERVICE_DISABLED",
+            service_said(off),
+        ),
+        (
+            403,
+            "This API method requires billing.",
+            "forbidden",
+            "BILLING_DISABLED",
+            service_said("This API method requires billing."),
+        ),
+        (
+            403,
+            "Daily Limit Exceeded",
+            "dailyLimitExceeded",
+            "",
+            TranslationError::QuotaUsed,
+        ),
+        (
+            403,
+            per_day,
+            "rateLimitExceeded",
+            "RATE_LIMIT_EXCEEDED",
+            TranslationError::QuotaUsed,
+        ),
+        (
+            403,
+            per_minute,
+            "rateLimitExceeded",
+            "RATE_LIMIT_EXCEEDED",
+            TranslationError::TooMany,
+        ),
+        (429, per_day, "", "", TranslationError::QuotaUsed),
+        (429, "Slow down.", "", "", TranslationError::TooMany),
+        (
+            403,
+            "User Rate Limit Exceeded",
+            "userRateLimitExceeded",
+            "",
+            TranslationError::TooMany,
+        ),
+        (
+            400,
+            "Invalid Value",
+            "invalid",
+            "",
+            service_said("Invalid Value"),
+        ),
+        (
+            413,
+            "Request payload size exceeds the limit.",
+            "",
+            "",
+            TranslationError::TooLong,
+        ),
+    ] {
+        let body = json!({ "error": {
+            "code": status,
+            "message": message,
+            "errors": [{ "message": message, "reason": older }],
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": newer,
+            }],
+        }});
+        assert_eq!(google_error(status, &body.to_string()), error, "{message}");
+    }
+}
+
+#[tokio::test]
+async fn google_lists_each_language_once() {
+    let (origin, requests) = server(|_, request| {
+        assert_eq!(request.target, "/language/translate/v2/languages?target=en");
+        ok(json!({
+            "data": {
+                "languages": [
+                    { "language": "de", "name": "German" },
+                    { "language": "he", "name": "Hebrew" },
+                    { "language": "iw", "name": "Hebrew" },
+                    { "language": "jw", "name": "Javanese" },
+                    { "language": "tl", "name": "Filipino" },
+                    { "language": "fil", "name": "Filipino" },
+                    { "language": "zh", "name": "Chinese (Simplified)" },
+                    { "language": "zh-CN", "name": "Chinese (Simplified)" },
+                    { "language": "zh-TW", "name": "Chinese (Traditional)" },
+                ]
+            }
+        }))
+    })
+    .await;
+    let service = Service::Google {
+        key: "k".into(),
+        seems: String::new(),
+        base: origin,
+    };
+    let targets = service.targets().await.unwrap();
+    let codes: Vec<&str> = targets.iter().map(|target| target.code.as_str()).collect();
+    assert_eq!(codes, ["de", "he", "jw", "fil", "zh-CN", "zh-TW"]);
+    assert_eq!(requests.lock().unwrap()[0].headers["x-goog-api-key"], "k");
 }

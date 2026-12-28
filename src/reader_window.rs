@@ -23,8 +23,9 @@ struct WindowReader {
     window: ReaderWindow,
     /// The list row it was opened from, which names its thread or message.
     row: RefCell<MailMessage>,
-    /// The mailbox the list showed the conversation in.
-    scope: Scope,
+    /// The mailbox the list showed the conversation in, if it was no search of
+    /// every folder.
+    listed_in: Option<Scope>,
     /// The conversation's messages, once loaded, and the one shown.
     messages: RefCell<Vec<MailMessage>>,
     selected: Cell<usize>,
@@ -175,6 +176,11 @@ pub(crate) fn shown_message(id: u64) -> Option<MailMessage> {
     Some(find(id)?.shown())
 }
 
+/// What lays out the window's message.
+pub(crate) fn renderer(id: u64) -> Option<Rc<RefCell<GpuEmailRenderer>>> {
+    Some(Rc::clone(&find(id)?.renderer))
+}
+
 /// The message of the conversation the window shows, once the
 /// conversation is here.
 pub(crate) fn shown_conversation_message(id: u64) -> Option<i64> {
@@ -185,8 +191,17 @@ pub(crate) fn shown_conversation_message(id: u64) -> Option<i64> {
         .map(|message| i64::from(message.id))
 }
 
-pub(crate) fn scope(id: u64) -> Option<Scope> {
-    Some(find(id)?.scope)
+/// The draft that Continue editing opens beside the message the window shows.
+pub(crate) fn draft_beside(id: u64) -> Option<i64> {
+    let reader = find(id)?;
+    let messages = reader.messages.borrow();
+    crate::reader_host::newest_draft_beside(&messages, reader.selected.get())
+}
+
+/// The mailbox the window's conversation was opened from, which is `None` for a
+/// search that looks in every folder.
+pub(crate) fn listed_in(id: u64) -> Option<Option<Scope>> {
+    Some(find(id)?.listed_in)
 }
 
 /// Show the window's message again, as after it was translated.
@@ -243,14 +258,14 @@ fn open(row_id: i32) {
     if windows.state.borrow().core.is_none() {
         return;
     }
-    let (row, scope) = {
+    let (row, listed_in) = {
         let state = windows.state.borrow();
         let Some(row) = state.messages.iter().find(|row| row.id == row_id).cloned() else {
             return;
         };
-        (row, state.scope)
+        (row, state.listed_in())
     };
-    open_row(&windows, row, scope, None, None);
+    open_row(&windows, row, listed_in, None, None);
 }
 
 /// A notification can name mail outside the list. Use its account's Inbox
@@ -267,7 +282,13 @@ pub(crate) fn open_notified(
         account_id: row.account_id,
         mailbox: StandardMailbox::Inbox,
     };
-    open_row(&windows, row, scope, Some(message_id), activation_token)
+    open_row(
+        &windows,
+        row,
+        Some(scope),
+        Some(message_id),
+        activation_token,
+    )
 }
 
 /// A second click in the list preserves the reader's selection. A notification
@@ -275,7 +296,7 @@ pub(crate) fn open_notified(
 fn open_row(
     windows: &Rc<Windows>,
     row: MailMessage,
-    scope: Scope,
+    listed_in: Option<Scope>,
     message_id: Option<i64>,
     activation_token: Option<String>,
 ) -> bool {
@@ -296,6 +317,7 @@ fn open_row(
         if native.is_minimized() {
             native.set_minimized(false);
         }
+        crate::window_controller::window_opened();
         if open.window.show().is_err() {
             return false;
         }
@@ -340,6 +362,9 @@ fn open_row(
     window
         .global::<Shortcuts>()
         .set_single_keys(app.global::<Shortcuts>().get_single_keys());
+    window
+        .global::<QuickReply>()
+        .set_offered(app.global::<QuickReply>().get_offered());
     crate::shortcuts::show_in(&window.global::<Shortcuts>());
     crate::date_fields_ui::install(&window, crate::date_format::current);
     crate::date_fields_ui::set_today(&window, chrono::Local::now().date_naive());
@@ -348,7 +373,7 @@ fn open_row(
         id,
         window,
         row: RefCell::new(row),
-        scope,
+        listed_in,
         messages: RefCell::default(),
         selected: Cell::new(0),
         renderer,
@@ -365,6 +390,7 @@ fn open_row(
     // The row shows while the conversation loads, as in the main window.
     render(windows, &reader);
     crate::window_places::restore(crate::window_places::Kind::Reader, &reader.window);
+    crate::window_controller::window_opened();
     if let Err(error) = reader.window.show() {
         close(id);
         app.set_render_status(UiMessage::detail(
@@ -374,7 +400,9 @@ fn open_row(
         return false;
     }
     crate::window_places::shown(crate::window_places::Kind::Reader, &reader.window);
-    if activation_token.is_some() {
+    // On a Mac no token comes along, and a window that a notification opens
+    // could stay behind the app in front.
+    if cfg!(target_os = "macos") || activation_token.is_some() {
         crate::window_chrome::focus(&reader.window, activation_token);
     }
     let opened = reader.row.borrow().thread_id;
@@ -459,6 +487,9 @@ fn close(id: u64) {
     let Some(windows) = registry() else {
         return;
     };
+    if let (Some(app), Some(reader)) = (windows.app.upgrade(), find(id)) {
+        crate::quick_reply::window_closes(&reader.reader(&app));
+    }
     let reader = {
         let mut open = windows.open.borrow_mut();
         let Some(index) = open.iter().position(|reader| reader.id == id) else {
@@ -477,6 +508,9 @@ fn close(id: u64) {
     crate::unsubscribe::forget(key);
     crate::message_source::forget(key);
     crate::account_mail_preferences::forget(key);
+    if let Some(app) = windows.app.upgrade() {
+        crate::quick_reply::clear(&reader.reader(&app));
+    }
     // The window goes once the event that closed it is handled, as the
     // callback that asked may still be running.
     Timer::single_shot(Duration::ZERO, move || {
@@ -649,6 +683,7 @@ fn render(windows: &Windows, reader: &WindowReader) {
         };
         let ui = host.ui();
         ui.set_selected_thread_index(i32::try_from(index).unwrap_or(i32::MAX));
+        ui.set_draft_beside(crate::reader_host::newest_draft_beside(&messages, index).is_some());
         ui.set_selected_account_uses_labels(state.connected_accounts.iter().any(|account| {
             account.id == row.account_id && account.mail_protocol == MailProtocol::Gmail
         }));
@@ -841,6 +876,14 @@ pub(super) fn single_keys_changed(enabled: bool) {
     }
 }
 
+/// The reply under a message was turned on or off in Settings: the windows
+/// follow.
+pub(super) fn quick_reply_offered(enabled: bool) {
+    for reader in all() {
+        reader.window.global::<QuickReply>().set_offered(enabled);
+    }
+}
+
 /// Actions got other keys in Settings, or from another device: the windows
 /// follow.
 pub(super) fn shortcuts_changed() {
@@ -943,11 +986,13 @@ fn connect(windows: &Rc<Windows>, app: &AppWindow, reader: &Rc<WindowReader>) {
     crate::ignored_mail::attach(&host);
     crate::label_keys::attach(&host, &windows.state);
     crate::text_encoding::attach(&host);
+    crate::quick_reply::attach(&host);
     crate::remote_images::attach(&host, &windows.state, &windows.runtime);
     crate::message_source::attach(&host);
     crate::message_files::attach(&host);
     crate::mail_rules::attach(&host);
     crate::event_from_message::attach(&host);
+    crate::composer::attach_template_from_message(&host);
     crate::attachment_controller::register(
         &host,
         &windows.state,
@@ -999,7 +1044,7 @@ fn watch(window: &ReaderWindow, id: u64) {
     window.window().on_winit_window_event(move |native, event| {
         use winit::event::WindowEvent;
         if !matches!(event, WindowEvent::RedrawRequested) {
-            crate::memory::release_free_heap_when_idle();
+            crate::memory::window_used();
         }
         if let WindowEvent::KeyboardInput { event, .. } = event
             && event.state.is_pressed()
@@ -1293,11 +1338,13 @@ fn print(id: u64) {
     let Some(app) = windows.app.upgrade() else {
         return;
     };
-    match crate::account_controller::print_shown_message(&windows.state, ReaderKey::Window(id)) {
+    match crate::account_controller::print_shown_message(
+        &app,
+        &windows.state,
+        ReaderKey::Window(id),
+    ) {
         Ok(()) => app.set_render_status(UiMessage::plain("Opened the system print view.")),
-        Err(error) => {
-            app.set_render_status(UiMessage::detail("Could not print message: {}", error))
-        }
+        Err(error) => crate::undo::tell(&app, error),
     }
 }
 

@@ -231,6 +231,23 @@ async fn place(c: &ConnectedClient, email_id: &str) -> Result<Option<Place>> {
     }))
 }
 
+/// Whether the server has Email `email_id`, and not in Trash.
+pub(super) async fn is_kept(
+    ctx: &SyncCtx,
+    account_id: i64,
+    c: &ConnectedClient,
+    email_id: &str,
+) -> Result<bool> {
+    let trash = ctx
+        .db
+        .read(move |conn| repo::folders::by_jmap_role(conn, account_id, roles::TRASH))
+        .await?
+        .and_then(|folder| folder.jmap_id);
+    Ok(place(c, email_id)
+        .await?
+        .is_some_and(|place| !trash.is_some_and(|trash| place.in_mailbox(&trash))))
+}
+
 /// What the server's Email of a draft says of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Standing {
@@ -569,7 +586,16 @@ async fn settle(
     let scheduled = scheduled_mailbox(ctx, config.id).await?;
     let drafts =
         ensure_role_mailbox(ctx, config.id, c, roles::DRAFTS, "Drafts", Role::Drafts).await?;
-    let place = place(c, email_id).await?;
+    let place = match place(c, email_id).await {
+        Ok(place) => place,
+        // The server has cancelled it, whatever becomes of this question.
+        // The cancel itself put the message in Drafts.
+        Err(error) if ended == Ended::CancelledHere => {
+            tracing::info!(account_id = config.id, %error, "the JMAP server didn't say where a cancelled message is");
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let due = ended == Ended::Forgotten && now_ms() >= send_at;
     let went_out = match &place {
         _ if ended == Ended::CancelledHere => false,
@@ -604,7 +630,8 @@ async fn back_to_drafts(
     place: Option<Place>,
 ) -> Result<()> {
     let in_drafts = match place {
-        // Gone: the next sync takes it away here too.
+        // Gone, so the next sync takes it away here too, or its cancel put it
+        // there and the server didn't say more.
         None => true,
         Some(place) if place.draft && place.in_mailbox(&drafts) => true,
         Some(_) => {

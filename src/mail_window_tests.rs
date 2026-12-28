@@ -927,6 +927,19 @@ impl Mailbox {
         });
     }
 
+    /// Until the action on the checked row `id` is done.
+    fn until_unchecked(&self, id: i32) {
+        for _ in 0..400 {
+            self.app.invoke_drain_action_updates();
+            if !self.state.borrow().checked_ids.contains(&id) {
+                return;
+            }
+            self.runtime
+                .block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+        }
+        panic!("row {id} is still checked");
+    }
+
     /// Until the mail store answered, and the message is in the reader.
     fn settle(&self) {
         settle(&self.app, &self.runtime, &self.state);
@@ -1265,6 +1278,156 @@ fn a_reply_quotes_the_chosen_message() {
     assert_eq!(quote, "reply");
     assert!(!text.contains("What the reader shows"), "{text}");
     app.hide().unwrap();
+}
+
+/// A label's key leaves none of the rows it was pressed for checked, nor the
+/// one that had the label already.
+#[test]
+fn a_label_key_unchecks_the_row_that_had_the_label() {
+    let mail = Mailbox::new(one_thread(), Duration::from_secs(60));
+    mail.write("INSERT INTO labels (id, name, keyword) VALUES (90, 'Receipts', 'receipts')");
+    mail.write("INSERT INTO message_labels (message_id, label_id) VALUES (29, 90)");
+    mail.choose(Scope::UNIFIED_INBOX);
+    mail.settle();
+    crate::label_keys::register(&mail.app, &mail.state);
+    let label = flectar_mail_core::models::Label {
+        id: 90,
+        name: "Receipts".into(),
+        color: String::new(),
+        keyword: "receipts".into(),
+        position: 0,
+        owner_account_id: None,
+        is_auto: false,
+        list_visibility: Default::default(),
+    };
+    // The key puts the label on row 30 too, and 0 takes it off both.
+    for (key, had) in [(1, 29), (0, 28)] {
+        {
+            let mut state = mail.state.borrow_mut();
+            state.labels = vec![label.clone()];
+            state.checked_ids = [30, had].into();
+            let has = |id| {
+                let row = state.messages.iter().find(|row| row.id == id);
+                row.unwrap().labels.contains(&90)
+            };
+            assert_eq!((has(30), has(had)), (key == 0, key == 1));
+        }
+        mail.app.global::<LabelKeys>().invoke_press(key, -1);
+        mail.until_unchecked(30);
+        assert!(mail.state.borrow().checked_ids.is_empty(), "key {key}");
+        mail.settle();
+    }
+    mail.app.hide().unwrap();
+}
+
+/// So does a move, from the picker or dragged, with a row whose mail was there
+/// already.
+#[test]
+fn a_move_unchecks_the_row_that_was_there_already() {
+    let mail = Mailbox::new(one_thread(), Duration::from_secs(60));
+    mail.choose(Scope::UNIFIED_INBOX);
+    mail.settle();
+    let folder = Scope::Folder(2);
+    for (moving, drags) in [(30, false), (28, true)] {
+        let rows = {
+            let mut state = mail.state.borrow_mut();
+            state.mailboxes = vec![crate::mail_drop_tests::mailbox(folder, 2, "Projects")];
+            state.checked_ids = [moving, 29].into();
+            let checked = state.messages.iter();
+            let checked = checked.filter(|row| [moving, 29].contains(&row.id));
+            checked.cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(rows.len(), 2);
+        let filed = rows.iter().map(|row| {
+            let folder = if row.id == 29 { 2 } else { 1 };
+            (MailTarget::of(row).unwrap(), vec![folder])
+        });
+        let filed = Filed::of(filed);
+        let moved = if drags {
+            let payload = dragged_mail(&mail.state.borrow(), moving, 1);
+            payload.filed.set(filed).unwrap();
+            let handle = mail.runtime.handle();
+            perform_mail_drop(&mail.app, &mail.state, handle, &payload, folder, 1, 2)
+        } else {
+            perform_mail_move(&mail.state, &rows, None, &filed, (folder, 1, 2))
+        };
+        moved.unwrap();
+        mail.until_unchecked(moving);
+        let left = mail.state.borrow().checked_ids.clone();
+        assert!(left.is_empty(), "dragged {drags}: {left:?}");
+        mail.settle();
+    }
+    mail.app.hide().unwrap();
+}
+
+/// A list can be older than the mail. What went elsewhere stays there, and its
+/// row goes with a word why.
+#[test]
+fn a_move_out_of_an_old_list_leaves_what_went_elsewhere() {
+    let mail = Mailbox::new(one_thread(), Duration::from_secs(60));
+    let handle = mail.runtime.handle();
+    crate::undo::install(&mail.app, &mail.state, handle, ExternalUrlOpener::default());
+    mail.write(
+        "INSERT INTO folders (id,account_id,path,role)
+         VALUES (3,1,'Projects',NULL), (4,1,'Receipts',NULL)",
+    );
+    mail.write("UPDATE messages SET folder_id = 3 WHERE id IN (29,30)");
+    let projects = Scope::Folder(3);
+    mail.choose(projects);
+    mail.settle();
+    assert_eq!(row_ids(&mail.state), [30, 29]);
+    mail.write("UPDATE messages SET folder_id = 2 WHERE id = 30");
+
+    let receipts = Scope::Folder(4);
+    let rows = {
+        let mut state = mail.state.borrow_mut();
+        state.mailboxes = vec![crate::mail_drop_tests::mailbox(receipts, 4, "Receipts")];
+        state.checked_ids = [30].into();
+        let rows = state.messages.iter().filter(|row| row.id == 30);
+        rows.cloned().collect::<Vec<_>>()
+    };
+    let target = MailTarget::of(&rows[0]).unwrap();
+    let filed = Filed::of([(target, vec![3])].into_iter());
+    perform_mail_move(&mail.state, &rows, Some(projects), &filed, (receipts, 1, 4)).unwrap();
+    mail.until_unchecked(30);
+    mail.settle();
+    assert_eq!(row_ids(&mail.state), [29]);
+    let message = mail.app.global::<Notice>().get_message();
+    assert_eq!(message.key, "Message action failed: {}");
+    assert_eq!(message.argument, "message is no longer available");
+    let db = &mail.core.file_core().db;
+    let home = db.read(|conn| {
+        let sql = "SELECT folder_id FROM messages WHERE id=30";
+        Ok(conn.query_row(sql, [], |row| row.get::<_, i64>(0))?)
+    });
+    assert_eq!(mail.runtime.block_on(home).unwrap(), 2);
+    mail.app.hide().unwrap();
+}
+
+/// The first words of a message that is still loading would pass for all of it on paper.
+#[test]
+fn a_message_prints_once_its_body_is_here() {
+    let mail = Mailbox::new(two_threads(), Duration::from_secs(60));
+    mail.choose(Scope::UNIFIED_INBOX);
+    let print_after = |failure: &str| {
+        {
+            let mut state = mail.state.borrow_mut();
+            state.selected_id = Some(29);
+            state.conversation_owner_id = None;
+            let message = state.messages.iter_mut().find(|message| message.id == 29);
+            let message = message.unwrap();
+            message.html = None;
+            message.body_pending = true;
+            message.body_failure = failure.into();
+        }
+        let reader = crate::reader_host::ReaderKey::Main;
+        crate::account_controller::print_shown_message(&mail.app, &mail.state, reader)
+    };
+    let loading = UiMessage::plain("This message is still loading. Print it again in a moment.");
+    assert_eq!(print_after(""), Err(loading));
+    let failed = UiMessage::plain("This message couldn't be downloaded.");
+    assert_eq!(print_after("unreachable"), Err(failed));
+    mail.app.hide().unwrap();
 }
 
 /// Select all takes in the rows the list hasn't loaded, but neither those
