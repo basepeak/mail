@@ -6,7 +6,13 @@ use crate::{
     models::{Signature, SignatureDefaults},
 };
 use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
-use std::{cell::RefCell, collections::HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
+
+pub mod import;
 
 /// A signature's HTML, pictures included, can be this large.
 pub const MAX_SIGNATURE_BYTES: usize = 256 * 1024;
@@ -137,7 +143,7 @@ const STYLE_PROPERTIES: &[&str] = &[
 /// each layout it keeps the same way.
 pub fn sanitize_html(html: &str) -> String {
     static SANITIZER: std::sync::LazyLock<ammonia::Builder<'static>> =
-        std::sync::LazyLock::new(|| sanitizer(is_embedded_picture));
+        std::sync::LazyLock::new(|| sanitizer(kept(is_embedded_picture)));
     cleaned(&SANITIZER, html)
 }
 
@@ -146,9 +152,54 @@ pub fn sanitize_html(html: &str) -> String {
 pub fn sanitize_draft_html(html: &str) -> String {
     static SANITIZER: std::sync::LazyLock<ammonia::Builder<'static>> =
         std::sync::LazyLock::new(|| {
-            sanitizer(|src| is_embedded_picture(src) || is_on_the_web(src))
+            sanitizer(kept(|src| is_embedded_picture(src) || is_on_the_web(src)))
         });
     cleaned(&SANITIZER, html)
+}
+
+/// [`sanitize_html`] with each picture whose address `embedded` holds shown from what it holds
+/// for it, a picture the signature holds itself.
+pub(crate) fn sanitize_html_embedding(html: &str, embedded: HashMap<String, String>) -> String {
+    let mut embedding = sanitizer(move |src| {
+        embedded
+            .get(src)
+            .cloned()
+            .or_else(|| is_embedded_picture(src).then(|| src.to_owned()))
+    });
+    embedding.add_url_schemes(PICTURE_SCHEMES);
+    // The schemes that reach the pictures would keep links to them too, so the signature is
+    // cleaned once more as Settings keep it.
+    sanitize_html(&cleaned(&embedding, html))
+}
+
+/// The schemes of pictures signatures from other apps show from beside them or from the
+/// message, which only their import reads.
+const PICTURE_SCHEMES: [&str; 2] = ["file", "cid"];
+
+/// The addresses of the pictures `html` shows, each once, in the order they come.
+pub(crate) fn picture_addresses(html: &str) -> Vec<String> {
+    let found = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&found);
+    let mut finding = sanitizer(move |src| {
+        let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !seen.iter().any(|address| address == src) {
+            seen.push(src.to_owned());
+        }
+        None
+    });
+    finding.add_url_schemes(PICTURE_SCHEMES);
+    finding.clean(html);
+    let addresses = found
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    addresses.clone()
+}
+
+/// A picture filter for [`sanitizer`] that keeps the addresses `keeps` takes as they are.
+fn kept(
+    keeps: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
+    move |src| keeps(src).then(|| src.to_owned())
 }
 
 fn cleaned(sanitizer: &ammonia::Builder<'static>, html: &str) -> String {
@@ -157,9 +208,10 @@ fn cleaned(sanitizer: &ammonia::Builder<'static>, html: &str) -> String {
     ))
 }
 
-/// Cleans HTML, keeping the pictures whose address `keeps_picture` takes.
+/// Cleans HTML, showing each picture from the address `picture` gives for its own, and leaving
+/// out those it gives none for.
 fn sanitizer(
-    keeps_picture: impl Fn(&str) -> bool + Send + Sync + 'static,
+    picture: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
 ) -> ammonia::Builder<'static> {
     let mut builder = ammonia::Builder::default();
     builder
@@ -190,7 +242,7 @@ fn sanitizer(
         .filter_style_properties(STYLE_PROPERTIES.iter().copied().collect())
         .attribute_filter(
             move |element, attribute, value| match (element, attribute) {
-                ("img", "src") => keeps_picture(value).then(|| value.into()),
+                ("img", "src") => picture(value).map(Into::into),
                 (_, "href") if has_data_scheme(value) => None,
                 _ => Some(value.into()),
             },
