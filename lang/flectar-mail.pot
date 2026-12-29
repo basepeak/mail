@@ -6051,6 +6051,10 @@ msgid "New signature"
 msgstr ""
 
 #: ui/components/account-mail-preferences.slint
+msgid "Import from file…"
+msgstr ""
+
+#: ui/components/account-mail-preferences.slint
 #: ui/dialogs/import-dialog.slint
 msgid "New messages"
 msgstr ""
