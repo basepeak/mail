@@ -555,7 +555,12 @@ pub(super) fn compose_from_reader(
 /// The composers, once installed.
 /// Opens a signature, or a new one when `signature` is `None`, in a composer to write.
 pub(super) fn edit_signature(app: &AppWindow, account_id: i64, signature: Option<Signature>) {
-    with_composers(|composers| composers.edit_signature(app, account_id, signature));
+    with_composers(|composers| composers.edit_signature(app, account_id, signature, false));
+}
+
+/// Opens a signature read from a file in a composer, as a new signature to look over and save.
+pub(super) fn edit_imported_signature(app: &AppWindow, account_id: i64, signature: Signature) {
+    with_composers(|composers| composers.edit_signature(app, account_id, Some(signature), true));
 }
 
 /// Files dragged over the main window, for its open message to show where
@@ -1401,12 +1406,14 @@ impl Composers {
     }
 
     /// Opens a signature to write in a composer of its own: on the desktop in a window beside
-    /// Settings and any message being written, and on phones in place of Settings.
+    /// Settings and any message being written, and on phones in place of Settings. An
+    /// `imported` signature isn't saved yet, however it opens.
     fn edit_signature(
         self: &Rc<Self>,
         app: &AppWindow,
         account_id: i64,
         signature: Option<Signature>,
+        imported: bool,
     ) {
         let session = if self.pop_out {
             let Some(host) = new_window(app) else {
@@ -1424,7 +1431,7 @@ impl Composers {
             self.open(app)
         };
         if let Some(session) = session {
-            session.start_signature(account_id, signature, !self.pop_out);
+            session.start_signature(account_id, signature, imported, !self.pop_out);
         }
     }
 
@@ -6273,6 +6280,7 @@ impl ComposeSession {
         self: &Rc<Self>,
         account_id: i64,
         signature: Option<Signature>,
+        imported: bool,
         return_to_settings: bool,
     ) {
         let Some(host) = self.host() else {
@@ -6293,7 +6301,9 @@ impl ComposeSession {
         });
         ui.set_account_id(i32::try_from(account_id).unwrap_or_default());
         ui.set_subject(name.as_str().into());
-        ui.set_signature_saved_name(name.into());
+        // A signature read from a file has no saved name, so it can be saved as it opens, and
+        // closing it asks about it.
+        ui.set_signature_saved_name(if imported { "".into() } else { name.into() });
         {
             let mut document = self.document.borrow_mut();
             // Plain text names no font, so a signature takes each message's own.
@@ -8181,7 +8191,7 @@ mod tests {
 
         // A new signature is as blank as a new message.
         let signature = composers.open(&app).unwrap();
-        signature.start_signature(1, None, false);
+        signature.start_signature(1, None, false, false);
         settle(app.window());
         share(&app, "First", &[]);
         assert!(signature.writes_signature() && !signature.disposed.get());
@@ -9639,6 +9649,47 @@ mod tests {
         host.window().set_size(slint::PhysicalSize::new(900, 700));
         settle(host.window());
         host.ui().set_subject("Work".into());
+        ends_once_changes_may_go(
+            &app,
+            host.window(),
+            "Discard changes to this signature?",
+            || !session.disposed.get(),
+        );
+    }
+
+    /// A signature read from a file is new until it's saved, though nothing in it changed.
+    #[test]
+    fn an_imported_signature_is_unsaved_as_it_opens() {
+        let Setup {
+            app,
+            composers,
+            _runtime,
+            _dir,
+        } = setup();
+        on_screen(&app);
+        edit_imported_signature(
+            &app,
+            1,
+            Signature {
+                id: String::new(),
+                account_id: 1,
+                name: "Work".into(),
+                html: "<p>Alex Doe</p>".into(),
+            },
+        );
+        let session = composers.sessions.borrow()[0].clone();
+        let host = session.host().unwrap();
+        host.window().set_size(slint::PhysicalSize::new(900, 700));
+        settle(host.window());
+        assert_eq!(host.ui().get_subject(), "Work");
+        assert_eq!(host.ui().get_body(), "Alex Doe");
+        assert!(
+            session
+                .signature_target
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| t.id.is_empty())
+        );
         ends_once_changes_may_go(
             &app,
             host.window(),
