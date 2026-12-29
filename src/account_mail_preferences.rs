@@ -1103,6 +1103,47 @@ pub(super) fn register(
         );
     });
     let weak = app.as_weak();
+    let work = tasks.clone();
+    ui.on_import_signature(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AccountMailPreferences>();
+        if ui.get_busy() {
+            return;
+        }
+        let account_id = i64::from(ui.get_account_id());
+        work.spawn(
+            &app,
+            true,
+            import_signature_file(),
+            move |app, result| match result {
+                Ok(None) => {}
+                Ok(Some(imported)) => {
+                    let ui = app.global::<AccountMailPreferences>();
+                    ui.set_status(match imported.left_out_pictures {
+                        0 => "".into(),
+                        1 => "1 picture couldn't be read and was left out.".into(),
+                        count => {
+                            format!("{count} pictures couldn't be read and were left out.").into()
+                        }
+                    });
+                    crate::composer::edit_imported_signature(
+                        &app,
+                        account_id,
+                        Signature {
+                            id: String::new(),
+                            account_id,
+                            name: imported.name,
+                            html: imported.html,
+                        },
+                    );
+                }
+                Err(error) => app
+                    .global::<AccountMailPreferences>()
+                    .set_status(format!("Could not import the signature: {error}").into()),
+            },
+        );
+    });
+    let weak = app.as_weak();
     let state_delete = state.clone();
     let work = tasks.clone();
     ui.on_delete_signature(move || {
@@ -1520,6 +1561,28 @@ async fn key_action(action: &str, fingerprint: &str, email: &str) -> Result<KeyR
         }
         _ => Err("Unknown key action.".into()),
     }
+}
+/// Asks for a signature file and reads it, or `None` when none is chosen.
+#[cfg(desktop)]
+async fn import_signature_file()
+-> Result<Option<flectar_mail_core::signatures::import::ImportedSignature>, String> {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("Import signature")
+        .add_filter("Signature", &["html", "htm", "txt"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    flectar_mail_core::signatures::import::import_file(file.path())
+        .await
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+#[cfg(mobile)]
+async fn import_signature_file()
+-> Result<Option<flectar_mail_core::signatures::import::ImportedSignature>, String> {
+    Err("Importing a signature needs a desktop.".into())
 }
 #[cfg(mobile)]
 async fn key_action(_: &str, _: &str, _: &str) -> Result<KeyResult, String> {
