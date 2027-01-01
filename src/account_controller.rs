@@ -661,6 +661,7 @@ pub(super) fn refresh_connected_accounts(app: &AppWindow, state: &Rc<RefCell<Inb
         &state.account_presentation,
         state.local_mail.is_some(),
     );
+    product_news::accounts_changed(app);
     let ui = app.global::<LocalMailUi>();
     ui.set_can_send(!state.connected_accounts.is_empty());
     ui.set_can_start(cfg!(desktop));
@@ -1341,29 +1342,6 @@ pub(super) fn normalize_appimage_environment() {
 }
 
 #[cfg(test)]
-mod calendar_connection_tests {
-    use super::*;
-
-    #[test]
-    fn a_code_keeps_the_error_text_under_it_apart() {
-        assert_eq!(connection_error(None), ("", ""));
-        assert_eq!(connection_error(Some("offline")), ("offline", ""));
-        assert_eq!(
-            connection_error(Some(
-                "too_large\njmap error: CalendarEvent/get failed: requestTooLarge"
-            )),
-            (
-                "too_large",
-                "jmap error: CalendarEvent/get failed: requestTooLarge"
-            )
-        );
-        // An error text that has a line break of its own stays whole.
-        let text = "caldav error: PROPFIND: HTTP 500\nInternal Server Error";
-        assert_eq!(connection_error(Some(text)), (text, ""));
-    }
-}
-
-#[cfg(test)]
 mod temporary_html_tests {
     use super::*;
 
@@ -1622,6 +1600,29 @@ mod told_errors_tests {
         window.invoke_open_message_in_browser();
         told();
         crate::reader_window::close_all();
+    }
+}
+
+#[cfg(test)]
+mod calendar_connection_tests {
+    use super::*;
+
+    #[test]
+    fn a_code_keeps_the_error_text_under_it_apart() {
+        assert_eq!(connection_error(None), ("", ""));
+        assert_eq!(connection_error(Some("offline")), ("offline", ""));
+        assert_eq!(
+            connection_error(Some(
+                "too_large\njmap error: CalendarEvent/get failed: requestTooLarge"
+            )),
+            (
+                "too_large",
+                "jmap error: CalendarEvent/get failed: requestTooLarge"
+            )
+        );
+        // An error text that has a line break of its own stays whole.
+        let text = "caldav error: PROPFIND: HTTP 500\nInternal Server Error";
+        assert_eq!(connection_error(Some(text)), (text, ""));
     }
 }
 
