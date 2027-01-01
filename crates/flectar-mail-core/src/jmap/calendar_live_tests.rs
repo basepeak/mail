@@ -4,7 +4,7 @@
 //! FLECTAR_CONTACTS_TEST_PASSWORD (see `real_server`), and never runs in CI.
 
 use super::*;
-use crate::jmap::calendars;
+use crate::jmap::calendars::{self, Listing, Place};
 
 /// What a call of the calendars of `c` answers, which must not fail.
 async fn on_calendars(c: &ConnectedClient, method: &str, arguments: Value) -> Value {
@@ -153,7 +153,8 @@ mod server_changes {
         assert_eq!(known, Some(Some(account.clone())));
         let connection = jmap_connection(&ctx).await.unwrap().id;
         let me = calendar_address(&c).await;
-        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, &c, connection, &[], &me)
+        let place = Place::of(&c).unwrap();
+        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, &place, connection, &[], &me)
             .await
             .unwrap();
         assert_eq!(synced.calendar_error, None);
@@ -239,7 +240,8 @@ mod server_changes {
         assert_eq!(known, Some(Some(account.clone())));
         let connection = jmap_connection(&ctx).await.unwrap().id;
         let me = calendar_address(&c).await;
-        let sync = || calendars::sync(&ctx.calendar_db, &ctx.bus, &c, connection, &[], &me);
+        let place = Place::of(&c).unwrap();
+        let sync = || calendars::sync(&ctx.calendar_db, &ctx.bus, &place, connection, &[], &me);
 
         let listed = on_calendars(
             &c,
@@ -548,7 +550,8 @@ mod edits {
             })
             .await
             .unwrap();
-        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, c, connection, &pushes, me)
+        let place = Place::of(c).unwrap();
+        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, &place, connection, &pushes, me)
             .await
             .unwrap();
         eprintln!("synced: {synced:?}");
@@ -778,7 +781,7 @@ mod edits {
             let changed = calendars::change_occurrence(
                 &ctx.calendar_db,
                 &ctx.bus,
-                &c,
+                &Place::of(&c).unwrap(),
                 connection,
                 &row,
                 &renamed(occurrence, title),
@@ -965,7 +968,8 @@ mod new_events {
             })
             .await
             .unwrap();
-        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, c, connection, &pushes, me)
+        let place = Place::of(c).unwrap();
+        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, &place, connection, &pushes, me)
             .await
             .unwrap();
         eprintln!("synced: {synced:?}");
@@ -1077,7 +1081,8 @@ mod reminders {
             })
             .await
             .unwrap();
-        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, c, connection, &pushes, me)
+        let place = Place::of(c).unwrap();
+        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, &place, connection, &pushes, me)
             .await
             .unwrap();
         assert_eq!(synced.calendar_error, None);
@@ -1107,7 +1112,8 @@ mod reminders {
             at,
             until,
         };
-        calendars::acknowledge(&ctx.calendar_db, c, connection, &row, &queued)
+        let place = Place::of(c).unwrap();
+        calendars::acknowledge(&ctx.calendar_db, &place, connection, &row, &queued)
             .await
             .unwrap()
     }
@@ -1120,7 +1126,8 @@ mod reminders {
         minutes: &[i64],
     ) -> bool {
         let row = event_row(ctx, id).await;
-        calendars::remind(&ctx.calendar_db, c, connection, &row, minutes)
+        let place = Place::of(c).unwrap();
+        calendars::remind(&ctx.calendar_db, &place, connection, &row, minutes)
             .await
             .unwrap()
     }
@@ -1615,7 +1622,8 @@ mod switch {
 
         // The JMAP server's first listing takes the events over by their
         // UIDs, as the same events, without telling of them as new.
-        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, &c, jmap, &[], &me)
+        let place = Place::of(&c).unwrap();
+        let synced = calendars::sync(&ctx.calendar_db, &ctx.bus, &place, jmap, &[], &me)
             .await
             .unwrap();
         assert!(synced.new_events.is_empty(), "{:?}", synced.new_events);
@@ -1662,7 +1670,7 @@ mod switch {
         // A pass of mail keeps them so, and the next sync finds nothing new.
         calendars::offer(&ctx, 1, &c, &mut known).await;
         assert_eq!(jmap_connection(&ctx).await.unwrap().id, jmap);
-        let again = calendars::sync(&ctx.calendar_db, &ctx.bus, &c, jmap, &[], &me)
+        let again = calendars::sync(&ctx.calendar_db, &ctx.bus, &place, jmap, &[], &me)
             .await
             .unwrap();
         assert!(again.new_events.is_empty(), "{:?}", again.new_events);
@@ -1711,19 +1719,25 @@ mod management {
             .has_capability("https://cyrusimap.org/ns/jmap/contacts");
         let me = calendar_address(&c).await;
         let (_dir, ctx, _config) = fixture().await;
+        let place = Place::of(&c).unwrap();
         let sync =
-            |connection| calendars::sync(&ctx.calendar_db, &ctx.bus, &c, connection, &[], &me);
-        let change =
-            |change: CalendarChange| calendars::change_calendars(&ctx.calendar_db, &c, 1, change);
+            |connection| calendars::sync(&ctx.calendar_db, &ctx.bus, &place, connection, &[], &me);
+        let managed = async || {
+            let listing = Listing::read(&ctx.db, &ctx.calendar_db, 1, &c).await?;
+            listing.managed(&ctx.calendar_db, 1).await
+        };
+        let change = async |change: CalendarChange| {
+            let changed = Listing::changed(&ctx.db, &ctx.calendar_db, 1, &c, None, change);
+            let (changed, listing) = changed.await?;
+            Result::Ok((changed, listing.managed(&ctx.calendar_db, 1).await?))
+        };
 
         // The account's calendars sync here over JMAP.
         let _nudges = ctx.calendars.watch(1).await;
         calendars::offer(&ctx, 1, &c, &mut None).await;
         let connection = jmap_connection(&ctx).await.expect("calendars offered").id;
         sync(connection).await.unwrap();
-        let listed = calendars::calendars_to_manage(&ctx.calendar_db, &c, 1)
-            .await
-            .unwrap();
+        let listed = managed().await.unwrap();
         eprintln!("listed: {listed:?}");
         assert!(listed.has_default, "{listed:?}");
         let home = listed
@@ -1774,9 +1788,7 @@ mod management {
             titles(&shown).contains(&("Only there", "Flectar live")),
             "{shown:?}"
         );
-        let listed = calendars::calendars_to_manage(&ctx.calendar_db, &c, 1)
-            .await
-            .unwrap();
+        let listed = managed().await.unwrap();
         assert!(
             calendar_named(&listed, "Flectar live")
                 .calendar_id
